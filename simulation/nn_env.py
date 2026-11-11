@@ -164,12 +164,14 @@ class FurutaTorchEnv:
         domain_rand: bool = True,
         quantize_sensors: bool = True,
         use_hw_fric_comp: bool = True,
+        deadzone_rad: float = 0.0785398,  # ±4.5° 真实硬件 Mode 0 静摩擦自锁死区 (ARM_DEADZONE_MODE0_Q16)
     ):
         self.batch_size = batch_size
         self.device = torch.device(device)
         self.domain_rand = domain_rand
         self.quantize_sensors = quantize_sensors
         self.use_hw_fric_comp = use_hw_fric_comp
+        self.deadzone_rad = deadzone_rad
 
         # 实机辨识校准物理参数 (对齐 Gowin/scratch/mode2_control/predict_closed_loop_model_20261104.json 实测辨识值):
         # 1. 考虑 1:20 减速箱折算转子惯量后 J1_eff = 0.0022 kg*m^2, 摆杆绕轴惯量 Jp = 0.000705 kg*m^2
@@ -335,7 +337,16 @@ class FurutaTorchEnv:
         theta_q16 = self._last_theta_deadzone * 65536.0
         dtheta_q16 = self._last_dtheta_soft * 65536.0
         alpha_err_phys = self._last_alpha_meas - self.applied_target_alpha
-        alpha_err_ctrl_q16 = alpha_err_phys * 17039.36
+        if self.deadzone_rad > 0.0:
+            dz = self.deadzone_rad
+            alpha_err_dz = torch.where(
+                alpha_err_phys > dz,
+                alpha_err_phys - dz,
+                torch.where(alpha_err_phys < -dz, alpha_err_phys + dz, torch.zeros_like(alpha_err_phys)),
+            )
+        else:
+            alpha_err_dz = alpha_err_phys
+        alpha_err_ctrl_q16 = alpha_err_dz * 17039.36
         dalpha_ctrl_q16 = self._last_dalpha_blend * 17039.36
 
         x_q88 = build_nn_inputs_q88(

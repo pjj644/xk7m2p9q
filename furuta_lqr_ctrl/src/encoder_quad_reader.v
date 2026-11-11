@@ -233,11 +233,12 @@ module encoder_quad_reader #(
     wire signed [35:0] delta_mult_36    = d_pulse_sum_r * K_VEL_18;
     wire signed [35:0] delta_vel_q16    = delta_mult_36 >>> 3;
 
-    // 拍 3: 基于已打拍的 raw_dalpha_q16 计算差值并送乘法器
+    // 拍 3: 基于已打拍的 raw_dalpha_q16 计算差值并送乘法器 (插拍切断组合长链)
     wire signed [31:0] diff_for_iir     = raw_dalpha_q16 - dalpha_rad_s_q16;
     wire signed [17:0] diff_iir_18      = (diff_for_iir > 32'sd131071) ? 18'sd131071 :
                                           ((diff_for_iir < -32'sd131072) ? -18'sd131072 : diff_for_iir[17:0]);
-    wire signed [35:0] iir_diff_mult    = diff_iir_18 * FILTER_ALPHA_18;
+    reg  signed [17:0] diff_iir_18_r;
+    wire signed [35:0] iir_diff_mult    = diff_iir_18_r * FILTER_ALPHA_18;
     reg  signed [35:0] iir_diff_mult_r;
     wire signed [31:0] iir_diff_shifted = iir_diff_mult_r >>> 16;
     reg  [2:0]         filter_step;
@@ -251,6 +252,7 @@ module encoder_quad_reader #(
             dalpha_rad_s_q16 <= 32'sd0;
             speed_pps        <= 32'sd0;
             d_pulse_sum_r    <= 18'sd0;
+            diff_iir_18_r    <= 18'sd0;
             iir_diff_mult_r  <= 36'sd0;
             filter_step      <= 3'd0;
             d_pulse_pipe[0]  <= 18'sd0;
@@ -269,6 +271,7 @@ module encoder_quad_reader #(
             dalpha_rad_s_q16 <= 32'sd0;
             speed_pps        <= 32'sd0;
             d_pulse_sum_r    <= 18'sd0;
+            diff_iir_18_r    <= 18'sd0;
             iir_diff_mult_r  <= 36'sd0;
             filter_step      <= 3'd0;
             d_pulse_pipe[0]  <= 18'sd0;
@@ -303,11 +306,15 @@ module encoder_quad_reader #(
             raw_dalpha_q16   <= delta_vel_q16[31:0];
             filter_step      <= 3'd3;
         end else if (filter_step == 3'd3) begin
-            // 拍 3: 寄存 IIR 乘法器输出，彻底切断 DSP 与累加器级联
-            iir_diff_mult_r  <= iir_diff_mult;
+            // 拍 3: 寄存差值 diff_iir_18，彻底切断减法器与乘法器级联
+            diff_iir_18_r    <= diff_iir_18;
             filter_step      <= 3'd4;
         end else if (filter_step == 3'd4) begin
-            // 拍 4: 连续平滑更新一阶数字滤波角速度 (绝对无死区突变)
+            // 拍 4: 寄存 IIR 乘法器输出
+            iir_diff_mult_r  <= iir_diff_mult;
+            filter_step      <= 3'd5;
+        end else if (filter_step == 3'd5) begin
+            // 拍 5: 连续平滑更新一阶数字滤波角速度 (绝对无死区突变)
             dalpha_rad_s_q16 <= dalpha_rad_s_q16 + iir_diff_shifted[31:0];
             filter_step      <= 3'd0;
         end

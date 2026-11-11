@@ -176,6 +176,20 @@ module j280_hw_top #(
     wire cmd_mode2_capture_pulse, cmd_mode2_predict_pulse, cmd_mode2_control_pulse;
     wire cmd_nn_toggle_pulse;
     reg  nn_ctrl_enable;
+    wire [7:0]         rx_byte_mon;
+    wire               rx_byte_valid_mon;
+    wire               nn_weight_wr_en;
+    wire [2:0]         nn_weight_wr_layer;
+    wire               nn_weight_wr_bank;
+    wire [9:0]         nn_weight_wr_addr;
+    wire signed [15:0] nn_weight_wr_data;
+    wire               nn_cmd_switch_bank;
+    wire               nn_cmd_target_bank;
+    wire               nn_cur_active_bank;
+    wire               cmd_nn_force_en_pulse;
+    wire               cmd_nn_force_en_val;
+    wire [15:0]        nn_loader_rx_packets;
+    wire [15:0]        nn_loader_chk_errors;
     wire [31:0] state_query_seq;
     wire [15:0] param_duration_ms;
     wire        cmd_query_params_pulse;
@@ -266,7 +280,9 @@ module j280_hw_top #(
         .hw_calib_zero_in        (sw3_calib_val),
         .hw_calib_pulse_in       (sw3_trigger && adc_has_sampled),
         .param_cal_en            (param_cal_en),
-        .param_cal_bias_8        (param_cal_bias_8)
+        .param_cal_bias_8        (param_cal_bias_8),
+        .rx_byte_mon             (rx_byte_mon),
+        .rx_byte_valid_mon       (rx_byte_valid_mon)
     );
 
     // 双通道控制融合与安全启停仲裁:
@@ -529,10 +545,24 @@ module j280_hw_top #(
     // Mode 0 / Mode 3 恒为 0, zero_eff 与固化逻辑 100% 一致。
     reg  signed [12:0] servo_zero_bias;
     reg               srv_locked;
-    // 神经网络控制使能锁存 (默认 DEFAULT_NN_EN, 串口发送 'N'/'n' 随时无扰在线切换)
+    wire signed [31:0] nn_mon_abs_theta = theta_err_q16[31] ? (-theta_err_q16) : theta_err_q16;
+    // 硬件级安全自锁脱扣打拍寄存器: 彻底切断角度误差到 PWM 跨模块组合长链
+    reg nn_safety_trip_r;
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n)
+            nn_safety_trip_r <= 1'b0;
+        else
+            nn_safety_trip_r <= nn_ctrl_enable && (fsm_state == 2'd2) && (nn_mon_abs_theta > 32'sd6863);
+    end
+
+    // 神经网络控制使能锁存 (默认 DEFAULT_NN_EN, 串口发送 'N'/'n' 随时无扰在线切换, 支持串口强切与 6.0° 硬件安全脱扣)
     always @(posedge clk_50m or negedge rst_n) begin
         if (!rst_n)
             nn_ctrl_enable <= (DEFAULT_NN_EN != 0);
+        else if (nn_safety_trip_r)
+            nn_ctrl_enable <= 1'b0;
+        else if (cmd_nn_force_en_pulse)
+            nn_ctrl_enable <= cmd_nn_force_en_val;
         else if (cmd_nn_toggle_pulse)
             nn_ctrl_enable <= ~nn_ctrl_enable;
     end
@@ -2437,7 +2467,7 @@ module j280_hw_top #(
     // -------------------------------------------------------------------------
     localparam integer NN_ENC_SCALE_SHIFT = (ADC_WIDTH >= 12) ? 2 : 0;
 
-    wire signed [31:0] nn_raw_alpha_err = is_servo_mode ? srv_position_error_r : alpha_err_raw_r;
+    wire signed [31:0] nn_raw_alpha_err = is_servo_mode ? srv_position_error_r : alpha_err_selected_r;
     reg  signed [31:0] nn_alpha_err_r;
     always @(posedge clk_50m or negedge rst_n) begin
         if (!rst_n) begin
@@ -2487,6 +2517,28 @@ module j280_hw_top #(
         .preproc_done (nn_preproc_done)
     );
 
+    // 串口定点权重在线热加载引擎 (0-DSP, 64-Byte 事务安全校验)
+    uart_weight_loader #(
+        .CLK_FREQ_HZ(CLK_FREQ_HZ)
+    ) u_nn_weight_loader (
+        .clk                  (clk_50m),
+        .rst_n                (rst_n),
+        .rx_byte_valid        (rx_byte_valid_mon),
+        .rx_byte              (rx_byte_mon),
+        .weight_wr_en         (nn_weight_wr_en),
+        .weight_wr_layer      (nn_weight_wr_layer),
+        .weight_wr_bank       (nn_weight_wr_bank),
+        .weight_wr_addr       (nn_weight_wr_addr),
+        .weight_wr_data       (nn_weight_wr_data),
+        .cmd_switch_bank      (nn_cmd_switch_bank),
+        .cmd_target_bank      (nn_cmd_target_bank),
+        .cur_active_bank      (nn_cur_active_bank),
+        .cmd_nn_force_en_pulse(cmd_nn_force_en_pulse),
+        .cmd_nn_force_en_val  (cmd_nn_force_en_val),
+        .packets_received     (nn_loader_rx_packets),
+        .checksum_errors      (nn_loader_chk_errors)
+    );
+
     mlp_controller #(
         .FC1_W_FILE("fc1_w.hex"),
         .FC1_B_FILE("fc1_b.hex"),
@@ -2495,18 +2547,26 @@ module j280_hw_top #(
         .FC3_W_FILE("fc3_w.hex"),
         .FC3_B_FILE("fc3_b.hex")
     ) u_mlp_ctrl (
-        .clk     (clk_50m),
-        .rst_n   (rst_n),
-        .start   (nn_preproc_done),
-        .x0      (nn_x0_q88),
-        .x1      (nn_x1_q88),
-        .x2      (nn_x2_q88),
-        .x3      (nn_x3_q88),
-        .x4      (nn_x4_q88),
-        .x5      (nn_x5_q88),
-        .u_out   (nn_u_out),
-        .pwm_duty(nn_pwm_duty),
-        .done    (nn_calc_done)
+        .clk            (clk_50m),
+        .rst_n          (rst_n),
+        .start          (nn_preproc_done),
+        .x0             (nn_x0_q88),
+        .x1             (nn_x1_q88),
+        .x2             (nn_x2_q88),
+        .x3             (nn_x3_q88),
+        .x4             (nn_x4_q88),
+        .x5             (nn_x5_q88),
+        .u_out          (nn_u_out),
+        .pwm_duty       (nn_pwm_duty),
+        .done           (nn_calc_done),
+        .weight_wr_en   (nn_weight_wr_en),
+        .weight_wr_layer(nn_weight_wr_layer),
+        .weight_wr_bank (nn_weight_wr_bank),
+        .weight_wr_addr (nn_weight_wr_addr),
+        .weight_wr_data (nn_weight_wr_data),
+        .cmd_switch_bank(nn_cmd_switch_bank),
+        .cmd_target_bank(nn_cmd_target_bank),
+        .cur_active_bank(nn_cur_active_bank)
     );
 
     wire signed [15:0] active_balance_pwm  = nn_ctrl_enable ? nn_pwm_duty  : lqr_pwm_final;
@@ -3387,10 +3447,10 @@ module j280_hw_top #(
     // 16. Debug Telemetry Expansion
     // -------------------------------------------------------------------------
     wire [7:0] srv_telemetry_flags = is_servo_mode ?
-        {srv_zero_hold, srv_zero_window_enable, srv_position_low_gain,
+        {nn_ctrl_enable, nn_cur_active_bank, srv_position_low_gain,
          (srv_zero_window_enable ? srv_zero_win_valid : (srv_fric_pos_r > 16'sd0)),
          srv_gliding_to_tgt, stall_dalpha_mute, srv_locked, srv_arrived} :
-        {6'b000000, stall_dalpha_mute, 1'b0};
+        {nn_ctrl_enable, nn_cur_active_bank, 4'b0000, stall_dalpha_mute, 1'b0};
 
     // Window-observer diagnostic: DZ is the window ADC-mean error, flag bit4
     // reports window validity. The original telemetry is retained with G=0.

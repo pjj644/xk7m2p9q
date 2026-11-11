@@ -89,8 +89,15 @@ module uart_cmd_rx #(
     output reg  [11:0]            param_zero_offset_12,
     output reg                    param_zero_updated_pulse,
     input  wire [11:0]            hw_calib_zero_in,    // 外部按键/自动标定锁存的新零位同步输入
-    input  wire                   hw_calib_pulse_in    // 外部标定有效脉冲
+    input  wire                   hw_calib_pulse_in,   // 外部标定有效脉冲
+
+    // 原始接收字节镜像输出 (供独立扩展协议模块如 uart_weight_loader 共享物理串口流)
+    output wire [7:0]             rx_byte_mon,
+    output wire                   rx_byte_valid_mon
 );
+
+    assign rx_byte_mon       = rx_byte;
+    assign rx_byte_valid_mon = rx_byte_valid;
 
     // -------------------------------------------------------------------------
     // 1. 物理引脚双级同步器与边沿检测

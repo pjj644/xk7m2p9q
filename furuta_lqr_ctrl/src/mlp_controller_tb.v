@@ -52,6 +52,15 @@ module mlp_controller_tb;
         .preproc_done (preproc_done)
     );
 
+    reg               tb_wr_en;
+    reg [2:0]         tb_wr_layer;
+    reg               tb_wr_bank;
+    reg [9:0]         tb_wr_addr;
+    reg signed [15:0] tb_wr_data;
+    reg               tb_cmd_switch;
+    reg               tb_cmd_target_bank;
+    wire              tb_cur_active_bank;
+
     mlp_controller #(
         .FC1_W_FILE("fc1_w.hex"),
         .FC1_B_FILE("fc1_b.hex"),
@@ -60,18 +69,26 @@ module mlp_controller_tb;
         .FC3_W_FILE("fc3_w.hex"),
         .FC3_B_FILE("fc3_b.hex")
     ) u_mlp (
-        .clk     (clk),
-        .rst_n   (rst_n),
-        .start   (preproc_done),
-        .x0      (x0_q88),
-        .x1      (x1_q88),
-        .x2      (x2_q88),
-        .x3      (x3_q88),
-        .x4      (x4_q88),
-        .x5      (x5_q88),
-        .u_out   (u_out),
-        .pwm_duty(pwm_duty),
-        .done    (mlp_done)
+        .clk            (clk),
+        .rst_n          (rst_n),
+        .start          (preproc_done),
+        .x0             (x0_q88),
+        .x1             (x1_q88),
+        .x2             (x2_q88),
+        .x3             (x3_q88),
+        .x4             (x4_q88),
+        .x5             (x5_q88),
+        .u_out          (u_out),
+        .pwm_duty       (pwm_duty),
+        .done           (mlp_done),
+        .weight_wr_en   (tb_wr_en),
+        .weight_wr_layer(tb_wr_layer),
+        .weight_wr_bank (tb_wr_bank),
+        .weight_wr_addr (tb_wr_addr),
+        .weight_wr_data (tb_wr_data),
+        .cmd_switch_bank(tb_cmd_switch),
+        .cmd_target_bank(tb_cmd_target_bank),
+        .cur_active_bank(tb_cur_active_bank)
     );
 
     initial begin
@@ -84,15 +101,22 @@ module mlp_controller_tb;
     reg [15:0] v_uprev, exp_x0, exp_x1, exp_x2, exp_x3, exp_x4, exp_x5, exp_u, exp_pwm;
 
     initial begin
-        rst_n         = 1'b0;
-        calc_en       = 1'b0;
-        theta_in_q16  = 32'sd0;
-        dtheta_in_q16 = 32'sd0;
-        alpha_err_q16 = 32'sd0;
-        dalpha_in_q16 = 32'sd0;
-        u_prev_q88    = 16'sd0;
-        err_cnt       = 0;
-        vec_idx       = 0;
+        rst_n              = 1'b0;
+        calc_en            = 1'b0;
+        theta_in_q16       = 32'sd0;
+        dtheta_in_q16      = 32'sd0;
+        alpha_err_q16      = 32'sd0;
+        dalpha_in_q16      = 32'sd0;
+        u_prev_q88         = 16'sd0;
+        tb_wr_en           = 1'b0;
+        tb_wr_layer        = 3'd0;
+        tb_wr_bank         = 1'b0;
+        tb_wr_addr         = 10'd0;
+        tb_wr_data         = 16'sd0;
+        tb_cmd_switch      = 1'b0;
+        tb_cmd_target_bank = 1'b0;
+        err_cnt            = 0;
+        vec_idx            = 0;
 
         repeat (10) @(posedge clk);
         rst_n = 1'b1;
@@ -161,6 +185,57 @@ module mlp_controller_tb;
             $display("PASS: 100%% Bit-Exact Match between Python Q8.8 and Verilog RTL!");
         else
             $display("FAIL: Found %0d mismatches!", err_cnt);
+
+        // =================================================================
+        // Dual-Bank Ping-Pong Hot-Update & Atomic Switch Verification
+        // =================================================================
+        $display("Testing Dual-Bank Ping-Pong Hot-Switch...");
+        // 1. Inactive bank is Bank 1. Write 16'sd128 to FC3_B on Bank 1
+        @(posedge clk);
+        tb_wr_en    <= 1'b1;
+        tb_wr_bank  <= 1'b1;
+        tb_wr_layer <= 3'd5; // FC3_B
+        tb_wr_addr  <= 10'd0;
+        tb_wr_data  <= 16'sd128;
+        @(posedge clk);
+        tb_wr_en    <= 1'b0;
+
+        // 2. Request switch to Bank 1
+        @(posedge clk);
+        tb_cmd_switch      <= 1'b1;
+        tb_cmd_target_bank <= 1'b1;
+        @(posedge clk);
+        tb_cmd_switch      <= 1'b0;
+
+        // Active bank must still be Bank 0 until start arrives!
+        if (tb_cur_active_bank !== 1'b0) begin
+            $display("FAIL: Active bank switched prematurely before start!");
+            err_cnt = err_cnt + 1;
+        end
+
+        // 3. Trigger inference with zero inputs
+        @(posedge clk);
+        theta_in_q16  <= 32'sd0;
+        dtheta_in_q16 <= 32'sd0;
+        alpha_err_q16 <= 32'sd0;
+        dalpha_in_q16 <= 32'sd0;
+        u_prev_q88    <= 16'sd0;
+        calc_en       <= 1'b1;
+        @(posedge clk);
+        calc_en       <= 1'b0;
+
+        while (!mlp_done) @(posedge clk);
+
+        if (tb_cur_active_bank !== 1'b1) begin
+            $display("FAIL: Active bank did not switch to Bank 1 upon start!");
+            err_cnt = err_cnt + 1;
+        end
+        if (u_out !== 16'sd128) begin
+            $display("FAIL: Hot-switched Bank 1 output mismatch: got %0d, expected 128", u_out);
+            err_cnt = err_cnt + 1;
+        end else begin
+            $display("PASS: Dual-Bank Ping-Pong Hot-Switch verified! u_out=%0d on Bank 1", u_out);
+        end
 
         $finish;
     end

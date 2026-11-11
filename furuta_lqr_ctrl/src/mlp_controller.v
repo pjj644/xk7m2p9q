@@ -40,27 +40,112 @@ module mlp_controller #(
     // 推理输出
     output reg  signed [15:0] u_out,      // Q8.8 网络输出 (钳位 [-2560, +2560])
     output reg  signed [15:0] pwm_duty,   // 电机 PWM 占空比 (钳位 [-1000, +1000])
-    output reg                done        // 单拍推理完成脉冲
+    output reg                done,       // 单拍推理完成脉冲
+
+    // -------------------------------------------------------------------------
+    // 权重在线热更新端口 (Ping-Pong 影子 RAM 异步写与无扰热切接口)
+    // -------------------------------------------------------------------------
+    input  wire               weight_wr_en,
+    input  wire [2:0]         weight_wr_layer, // 0:FC1_W, 1:FC1_B, 2:FC2_W, 3:FC2_B, 4:FC3_W, 5:FC3_B
+    input  wire               weight_wr_bank,  // 0: Bank0, 1: Bank1
+    input  wire [9:0]         weight_wr_addr,
+    input  wire signed [15:0] weight_wr_data,
+    input  wire               cmd_switch_bank, // 请求切换生效 Bank 脉冲
+    input  wire               cmd_target_bank, // 0: Bank0, 1: Bank1
+    output wire               cur_active_bank  // 当前正在执行推理的 Bank
 );
 
     // -------------------------------------------------------------------------
-    // 1. 权重与偏置 ROM 存储阵列 (由 .hex 文件初始化, 综合推断为 BSRAM / SSRAM)
+    // 1. 权重与偏置 Ping-Pong 双缓冲 BSRAM 存储阵列 (Bank 0 与 Bank 1)
     // -------------------------------------------------------------------------
-    reg signed [15:0] fc1_w [0:191];   // 32 x 6 = 192
-    reg signed [15:0] fc1_b [0:31];    // 32
-    reg signed [15:0] fc2_w [0:1023];  // 32 x 32 = 1024
-    reg signed [15:0] fc2_b [0:31];    // 32
-    reg signed [15:0] fc3_w [0:31];    // 1 x 32 = 32
-    reg signed [15:0] fc3_b [0:0];     // 1
+    reg signed [15:0] fc1_w_b0 [0:191];
+    reg signed [15:0] fc1_w_b1 [0:191];
+    reg signed [15:0] fc1_b_b0 [0:31];
+    reg signed [15:0] fc1_b_b1 [0:31];
+
+    reg signed [15:0] fc2_w_b0 [0:1023];
+    reg signed [15:0] fc2_w_b1 [0:1023];
+    reg signed [15:0] fc2_b_b0 [0:31];
+    reg signed [15:0] fc2_b_b1 [0:31];
+
+    reg signed [15:0] fc3_w_b0 [0:31];
+    reg signed [15:0] fc3_w_b1 [0:31];
+    reg signed [15:0] fc3_b_b0 [0:0];
+    reg signed [15:0] fc3_b_b1 [0:0];
 
     initial begin
-        $readmemh(FC1_W_FILE, fc1_w);
-        $readmemh(FC1_B_FILE, fc1_b);
-        $readmemh(FC2_W_FILE, fc2_w);
-        $readmemh(FC2_B_FILE, fc2_b);
-        $readmemh(FC3_W_FILE, fc3_w);
-        $readmemh(FC3_B_FILE, fc3_b);
+        $readmemh(FC1_W_FILE, fc1_w_b0);
+        $readmemh(FC1_W_FILE, fc1_w_b1);
+        $readmemh(FC1_B_FILE, fc1_b_b0);
+        $readmemh(FC1_B_FILE, fc1_b_b1);
+        $readmemh(FC2_W_FILE, fc2_w_b0);
+        $readmemh(FC2_W_FILE, fc2_w_b1);
+        $readmemh(FC2_B_FILE, fc2_b_b0);
+        $readmemh(FC2_B_FILE, fc2_b_b1);
+        $readmemh(FC3_W_FILE, fc3_w_b0);
+        $readmemh(FC3_W_FILE, fc3_w_b1);
+        $readmemh(FC3_B_FILE, fc3_b_b0);
+        $readmemh(FC3_B_FILE, fc3_b_b1);
     end
+
+    // -------------------------------------------------------------------------
+    // 权重在线热写入端口 (写入非活跃 Bank，与推理完全无竞争)
+    // -------------------------------------------------------------------------
+    always @(posedge clk) begin
+        if (weight_wr_en) begin
+            case (weight_wr_layer)
+                3'd0: if (weight_wr_bank) fc1_w_b1[weight_wr_addr[7:0]] <= weight_wr_data;
+                      else                fc1_w_b0[weight_wr_addr[7:0]] <= weight_wr_data;
+                3'd1: if (weight_wr_bank) fc1_b_b1[weight_wr_addr[4:0]] <= weight_wr_data;
+                      else                fc1_b_b0[weight_wr_addr[4:0]] <= weight_wr_data;
+                3'd2: if (weight_wr_bank) fc2_w_b1[weight_wr_addr[9:0]] <= weight_wr_data;
+                      else                fc2_w_b0[weight_wr_addr[9:0]] <= weight_wr_data;
+                3'd3: if (weight_wr_bank) fc2_b_b1[weight_wr_addr[4:0]] <= weight_wr_data;
+                      else                fc2_b_b0[weight_wr_addr[4:0]] <= weight_wr_data;
+                3'd4: if (weight_wr_bank) fc3_w_b1[weight_wr_addr[4:0]] <= weight_wr_data;
+                      else                fc3_w_b0[weight_wr_addr[4:0]] <= weight_wr_data;
+                3'd5: if (weight_wr_bank) fc3_b_b1[0] <= weight_wr_data;
+                      else                fc3_b_b0[0] <= weight_wr_data;
+                default: ;
+            endcase
+        end
+    end
+
+    // -------------------------------------------------------------------------
+    // Ping-Pong 原子切换控制逻辑:
+    // 仅在单次推理周期的起始拍 (start) 原子锁存生效，绝不会在 1640 拍推理中途发生跳变！
+    // -------------------------------------------------------------------------
+    reg active_bank;
+    reg req_bank;
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            active_bank <= 1'b0;
+            req_bank    <= 1'b0;
+        end else begin
+            if (cmd_switch_bank)
+                req_bank <= cmd_target_bank;
+
+            if (start)
+                active_bank <= req_bank;
+        end
+    end
+
+    assign cur_active_bank = active_bank;
+
+    reg [5:0]  n_idx;       // 当前层输出神经元索引 (0..31)
+    reg [5:0]  i_idx;       // 当前神经元输入特征索引 (0..31)
+    reg [7:0]  w1_addr;     // Layer 1 线性权重地址 (0..191)
+    reg [9:0]  w2_addr;     // Layer 2 线性权重地址 (0..1023)
+    reg [4:0]  w3_addr;     // Layer 3 线性权重地址 (0..31)
+
+    // 当前活跃 Bank 读出多路选择器
+    wire signed [15:0] fc1_w_cur = active_bank ? fc1_w_b1[w1_addr] : fc1_w_b0[w1_addr];
+    wire signed [15:0] fc1_b_cur = active_bank ? fc1_b_b1[n_idx[4:0]] : fc1_b_b0[n_idx[4:0]];
+    wire signed [15:0] fc2_w_cur = active_bank ? fc2_w_b1[w2_addr] : fc2_w_b0[w2_addr];
+    wire signed [15:0] fc2_b_cur = active_bank ? fc2_b_b1[n_idx[4:0]] : fc2_b_b0[n_idx[4:0]];
+    wire signed [15:0] fc3_w_cur = active_bank ? fc3_w_b1[w3_addr] : fc3_w_b0[w3_addr];
+    wire signed [15:0] fc3_b_cur = active_bank ? fc3_b_b1[0] : fc3_b_b0[0];
 
     // -------------------------------------------------------------------------
     // 2. 神经元激活缓存与输入快照寄存器
@@ -85,12 +170,6 @@ module mlp_controller #(
 
     reg [2:0] state;
     reg [1:0] phase;
-
-    reg [5:0]  n_idx;       // 当前层输出神经元索引 (0..31)
-    reg [5:0]  i_idx;       // 当前神经元输入特征索引 (0..31)
-    reg [7:0]  w1_addr;     // Layer 1 线性权重地址 (0..191)
-    reg [9:0]  w2_addr;     // Layer 2 线性权重地址 (0..1023)
-    reg [4:0]  w3_addr;     // Layer 3 线性权重地址 (0..31)
 
     // Stage 1: 同步 ROM/缓存读取寄存器
     reg signed [15:0] w_reg;
@@ -223,13 +302,13 @@ module mlp_controller #(
                 ST_LAYER1, ST_LAYER2, ST_LAYER3: begin
                     case (phase)
                         PH_INIT: begin
-                            // 装载偏置 (左移 8 位对齐 Q16.16 累加域)
+                            // 装载当前活跃 Bank 偏置 (左移 8 位对齐 Q16.16 累加域)
                             if (state == ST_LAYER1)
-                                acc <= {{12{fc1_b[n_idx[4:0]][15]}}, fc1_b[n_idx[4:0]], 8'd0};
+                                acc <= {{12{fc1_b_cur[15]}}, fc1_b_cur, 8'd0};
                             else if (state == ST_LAYER2)
-                                acc <= {{12{fc2_b[n_idx[4:0]][15]}}, fc2_b[n_idx[4:0]], 8'd0};
+                                acc <= {{12{fc2_b_cur[15]}}, fc2_b_cur, 8'd0};
                             else
-                                acc <= {{12{fc3_b[0][15]}}, fc3_b[0], 8'd0};
+                                acc <= {{12{fc3_b_cur[15]}}, fc3_b_cur, 8'd0};
 
                             i_idx       <= 6'd0;
                             pipe_vld_s1 <= 1'b0;
@@ -239,20 +318,20 @@ module mlp_controller #(
                         end
 
                         PH_RUN: begin
-                            // Stage 1: 同步读取权重与输入激活
+                            // Stage 1: 同步读取当前活跃 Bank 权重与输入激活
                             if (i_idx < cur_n_in) begin
                                 pipe_vld_s1 <= 1'b1;
                                 i_idx       <= i_idx + 6'd1;
                                 if (state == ST_LAYER1) begin
-                                    w_reg   <= fc1_w[w1_addr];
+                                    w_reg   <= fc1_w_cur;
                                     x_reg   <= x_buf[i_idx[2:0]];
                                     w1_addr <= w1_addr + 8'd1;
                                 end else if (state == ST_LAYER2) begin
-                                    w_reg   <= fc2_w[w2_addr];
+                                    w_reg   <= fc2_w_cur;
                                     x_reg   <= h1[i_idx[4:0]];
                                     w2_addr <= w2_addr + 10'd1;
                                 end else begin
-                                    w_reg   <= fc3_w[w3_addr];
+                                    w_reg   <= fc3_w_cur;
                                     x_reg   <= h2[i_idx[4:0]];
                                     w3_addr <= w3_addr + 5'd1;
                                 end
