@@ -1,0 +1,385 @@
+为了保证 Python 训练出来的模型放到 FPGA 上能一次跑通，整个工程必须遵循一个核心铁律：取消所有物理单位（弧度、米、牛米）的浮点换算，Python 训练环境与 FPGA 硬件全部统一使用“硬件原生量化单位 + Q8.8 定点数”进行对齐。
+第一阶段：统一硬件与软件的“度量衡”（最关键一步）
+在写任何代码前，先规定好 FPGA 内部送给神经网络的 6 个状态输入 和 1 个控制输出 的定点数缩放标准（Q8.8 格式：16位有符号整数 int16，实际数值 = 寄存器整数值 / 256.0）。
+假设你的控制周期为 T_s = 5\text{ ms} (200 Hz)（对于机械倒立摆，200Hz 既能保证极佳的动态响应，又能让单周期内的角度差分值足够大，避免速度分辨率丢失）：
+ * x_0 摆杆角度观测值 (theta_obs)：
+   * 硬件直接用 (ADC当前值 - 3200) 作为原始偏差。
+   * 送到网络的数值定义为：theta_obs = (ADC - 3200) / 16.0。
+   * 对应 Q8.8 寄存器值：(ADC - 3200) <<< 4（即左移 4 位）。当 ADC 在 3180 \sim 3220 漂移时，x_0 的漂移量在 \pm 1.25 之间。
+ * x_1 摆杆角速度 (theta_dot)：
+   * 取当前拍与前第 4 拍的 ADC 差值（滑动窗口差分，天然滤除 ADC 高频毛刺）：ADC[t] - ADC[t-4]。
+   * 送到网络的数值定义为：(ADC[t] - ADC[t-4]) / 4.0，对应 Q8.8 寄存器值：(ADC[t] - ADC[t-4]) <<< 6。
+ * x_2 旋臂角度 (alpha)：
+   * 假设编码器一圈 4000 脉冲，定义 alpha = 编码器计数 / 256.0，对应 Q8.8 寄存器值：直接取编码器计数的低 16 位有符号数 enc_count[15:0]。
+ * x_3 旋臂角速度 (alpha_dot)：
+   * 定义为 (enc[t] - enc[t-4]) / 16.0，对应 Q8.8 寄存器值：(enc[t] - enc[t-4]) <<< 4。
+ * x_4 旋臂位置限幅积分 (alpha_int) —— 专治 ADC 零点漂移：
+   * 每个控制周期（5ms）累加一次：alpha_int = clamp(alpha_int + alpha * 0.05, -5.0, +5.0)。
+   * 只要 ADC 零点偏在 3180，摆杆为了不倒就会迫使旋臂往一边跑，积分项 x_4 就会迅速积累，逼迫网络输出修正量把旋臂拉回中心，从而自动找到真正的物理平衡点。
+ * x_5 上一拍的控制输出 (u_prev) —— 专治非对称摩擦：
+   * 直接把上一拍神经网络输出的动作存下来作为输入，帮助网络感知死区与加减速滞后。
+ * 输出 u (u_cmd)：
+   * 范围限制在 [-10.0, +10.0]（对应 Q8.8 的 [-2560, +2560]），后续直接映射为电机 PWM。
+第二阶段：板级 10 分钟快速标定（获取真实物理边界）
+在用现有的 LQR 代码工程上，花 10 分钟测出以下 3 个硬件常数，填进后面的 Python 脚本里：
+ * 摆杆分辨率 K_{\text{adc}}：把摆杆垂直向上立住（约 3200），轻轻往右偏到大约 15^\circ（0.262\text{ rad}），看 ADC 变化了多少。比如变化了 160，说明 1\text{ rad} \approx 610\text{ LSB}。
+ * 正向与反向死区（DEADZONE_POS, DEADZONE_NEG）：把摆杆卸下或自然下垂，给电机缓慢增加正向 PWM，记录旋臂刚开始持续转动时的 PWM 占空比（比如正向是 8%，反向是 12%）。
+ * 转化关系：我们把最大可用 PWM 设为对应 \vert{}u\vert{} = 10.0。如果正向死区是 8%，就相当于在 [-10, 10] 的尺度下，正向死区阈值为 d_+ = 0.8，反向死区阈值为 d_- = 1.2。
+第三阶段：PC 端 PyTorch 训练与定点导出（一站式完整脚本）
+不需要安装复杂的 Gymnasium 或 Stable-Baselines3，对于旋转倒立摆的局部镇定与抗扰控制，直接使用 基于可微物理仿真环境（Differentiable Physics Simulation）的策略梯度训练 是最快、最稳的方案——只需纯 PyTorch，运行 30 秒即可收敛，并且能把你的 3180~3220 零点漂移 和 左右不对称摩擦 100% 刻画进去。
+在电脑上新建 train_and_export.py 并运行：
+import torch
+import torch.nn as nn
+import numpy as np
+
+# ==================== 1. 定义 6-32-32-1 神经网络控制器 ====================
+class NNController(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.fc1 = nn.Linear(6, 32)
+        self.fc2 = nn.Linear(32, 32)
+        self.fc3 = nn.Linear(32, 1)
+        self.relu = nn.ReLU()
+
+    def forward(self, x):
+        x = self.relu(self.fc1(x))
+        x = self.relu(self.fc2(x))
+        # 输出限制在 [-10.0, 10.0] 范围内
+        return torch.clamp(self.fc3(x), -10.0, 10.0)
+
+# ==================== 2. 带有零点漂移与非对称摩擦的批量物理仿真 ====================
+def simulate_batch(model, batch_size=256, steps=200):
+    dt = 0.005 # 5ms 控制周期 (200Hz)
+    device = next(model.parameters()).device
+
+    # --- 域随机化 (Domain Randomization) ---
+    # 1) 随机初始物理状态 (摆角在 ±8度内，旋臂在 ±30度内)
+    theta_true = (torch.rand(batch_size, 1, device=device) - 0.5) * 0.28
+    theta_dot_true = (torch.rand(batch_size, 1, device=device) - 0.5) * 0.5
+    alpha_true = (torch.rand(batch_size, 1, device=device) - 0.5) * 1.0
+    alpha_dot_true = (torch.rand(batch_size, 1, device=device) - 0.5) * 1.0
+
+    # 2) 核心痛点1：每次上电 ADC 零点在 3180~3220 随机漂移 (±20 LSB)
+    adc_offset = (torch.rand(batch_size, 1, device=device) - 0.5) * 40.0 
+
+    # 3) 核心痛点2：左右摩擦与死区不一致 (在此填入你实测的粗略范围)
+    deadzone_pos = 0.6 + torch.rand(batch_size, 1, device=device) * 0.5  # 正向死区 0.6~1.1
+    deadzone_neg = 0.9 + torch.rand(batch_size, 1, device=device) * 0.6  # 反向死区 0.9~1.5
+    fric_visc_pos = 1.5 + torch.rand(batch_size, 1, device=device) * 1.0 # 正向粘滞摩擦
+    fric_visc_neg = 2.2 + torch.rand(batch_size, 1, device=device) * 1.2 # 反向粘滞摩擦
+
+    # 物理参数随机化 (±20% 容差，保证 Sim-to-Real 鲁棒性)
+    g_eff = 35.0 * (0.9 + 0.2 * torch.rand(batch_size, 1, device=device)) # 重力翻转加速度系数
+    k_motor = 12.0 * (0.85 + 0.3 * torch.rand(batch_size, 1, device=device)) # 电机推力增益
+    k_couple = 0.8 * (0.9 + 0.2 * torch.rand(batch_size, 1, device=device)) # 旋臂-摆杆耦合系数
+
+    # 硬件传感器换算常数 (按你板子的实际分辨率微调)
+    K_ADC_PER_RAD = 610.0  # 1 弧度对应的 ADC 变化量
+    K_ENC_PER_RAD = 636.6  # 1 弧度对应的编码器脉冲数 (4000 / 2*pi)
+
+    alpha_int = torch.zeros(batch_size, 1, device=device)
+    u_prev = torch.zeros(batch_size, 1, device=device)
+    total_loss = 0.0
+
+    for t in range(steps):
+        # --- A. 模拟 FPGA 硬件传感器采样与 Q8.8 量纲对齐 ---
+        adc_noise = torch.randn_like(theta_true) * 1.5 # 模拟 ADC 采样噪声
+        adc_diff_from_3200 = theta_true * K_ADC_PER_RAD + adc_offset + adc_noise
+        
+        x0_theta_obs = adc_diff_from_3200 / 16.0
+        x1_theta_dot = (theta_dot_true * K_ADC_PER_RAD * (4 * dt)) / 4.0
+        x2_alpha     = (alpha_true * K_ENC_PER_RAD) / 256.0
+        x3_alpha_dot = (alpha_dot_true * K_ENC_PER_RAD * (4 * dt)) / 16.0
+        
+        # 旋臂位置积分更新 (与 FPGA 内部逻辑严格一致: 每次加 x2_alpha / 32)
+        alpha_int = torch.clamp(alpha_int + x2_alpha * 0.03125, -5.0, 5.0)
+
+        # 拼接 6 维输入向量喂给神经网络
+        obs = torch.cat([x0_theta_obs, x1_theta_dot, x2_alpha, x3_alpha_dot, alpha_int, u_prev], dim=1)
+        u_cmd = model(obs)
+
+        # --- B. 模拟非对称死区与左右不一致的摩擦力 ---
+        u_effective = torch.where(
+            u_cmd > deadzone_pos, u_cmd - deadzone_pos,
+            torch.where(u_cmd < -deadzone_neg, u_cmd + deadzone_neg, torch.zeros_like(u_cmd))
+        )
+        friction_acc = torch.where(
+            alpha_dot_true >= 0,
+            fric_visc_pos * alpha_dot_true,
+            fric_visc_neg * alpha_dot_true
+        )
+
+        # --- C. 旋转倒立摆非线性动力学更新 ---
+        alpha_acc = k_motor * u_effective - friction_acc
+        theta_acc = g_eff * torch.sin(theta_true) - k_couple * alpha_acc * torch.cos(theta_true)
+
+        theta_dot_true = theta_dot_true + theta_acc * dt
+        theta_true     = theta_true + theta_dot_true * dt
+        alpha_dot_true = alpha_dot_true + alpha_acc * dt
+        alpha_true     = alpha_true + alpha_dot_true * dt
+
+        # --- D. 损失函数设计 (关键：惩罚真实摆角与旋臂偏离，逼迫网络克服 ADC 偏置) ---
+        step_loss = (
+            15.0 * (theta_true ** 2) +
+            1.5  * (theta_dot_true ** 2) +
+            4.0  * (alpha_true ** 2) +
+            0.5  * (alpha_dot_true ** 2) +
+            0.02 * (u_cmd ** 2) +
+            0.05 * ((u_cmd - u_prev) ** 2) # 抑制控制量高频抖振
+        )
+        total_loss = total_loss + step_loss.mean()
+        u_prev = u_cmd
+
+    return total_loss / steps
+
+# ==================== 3. 训练与 Q8.8 定点数导出 ====================
+if __name__ == "__main__":
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = NNController().to(device)
+    optimizer = torch.optim.Adam(model.parameters(), lr=0.005)
+
+    print("开始训练抗零点漂移与非对称摩擦的 MLP 控制器...")
+    for epoch in range(1, 601):
+        optimizer.zero_grad()
+        loss = simulate_batch(model, batch_size=512, steps=250)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+        optimizer.step()
+        if epoch % 100 == 0:
+            print(f"Epoch {epoch:3d} | Loss: {loss.item():.4f}")
+
+    # 导出为 Verilog 可直接 $readmemh 读取的 Q8.8 格式 (.hex)
+    SCALE = 256
+    def dump_hex(tensor, filename):
+        q_val = torch.clamp(torch.round(tensor.cpu() * SCALE), -32768, 32767).to(torch.int16).numpy()
+        with open(filename, "w") as f:
+            for v in q_val.flatten():
+                f.write(f"{np.uint16(v):04x}\n")
+
+    dump_hex(model.fc1.weight.data, "fc1_w.hex")
+    dump_hex(model.fc1.bias.data,   "fc1_b.hex")
+    dump_hex(model.fc2.weight.data, "fc2_w.hex")
+    dump_hex(model.fc2.bias.data,   "fc2_b.hex")
+    dump_hex(model.fc3.weight.data, "fc3_w.hex")
+    dump_hex(model.fc3.bias.data,   "fc3_b.hex")
+    print("导出成功！已生成 fc1_w.hex ~ fc3_b.hex 共 6 个硬件权重文件。")
+
+第四阶段：GW2A-LV55 端侧 Verilog 完整硬件实现
+把上面生成的 6 个 .hex 文件放到你的 Gowin EDA 工程目录下。接下来只需要新增两个 Verilog 模块，替换掉你原来工程里的 LQR 计算模块。
+模块 1：传感器预处理与积分器 (sensor_preproc.v)
+负责在每次 200Hz 采样中断到来时，将原始 ADC（3180~3220 零点）和编码器脉冲无损转化为与 Python 完全对齐的 6 个 Q8.8 定点数：
+module sensor_preproc (
+    input  wire               clk,
+    input  wire               rst_n,
+    input  wire               sample_tick, // 200Hz (5ms) 采样控制脉冲
+    input  wire [11:0]        adc_raw,     // 摆杆 ADC 原始值 (平衡点约 3180~3220)
+    input  wire signed [15:0] enc_raw,     // 旋臂正交编码器累计脉冲数
+    input  wire signed [15:0] u_prev_in,   // 上一拍 MLP 输出的控制量 (Q8.8)
+    
+    output reg                state_valid, // 预处理完成，触发后级 MLP 推理
+    output reg  signed [15:0] x0_theta,
+    output reg  signed [15:0] x1_theta_dot,
+    output reg  signed [15:0] x2_alpha,
+    output reg  signed [15:0] x3_alpha_dot,
+    output reg  signed [15:0] x4_alpha_int,
+    output reg  signed [15:0] x5_u_prev
+);
+
+    // 4 拍滑动历史缓存，用于计算低噪声差分速度
+    reg signed [15:0] adc_hist [0:3];
+    reg signed [15:0] enc_hist [0:3];
+    integer k;
+
+    wire signed [15:0] adc_centered = {4'd0, adc_raw} - 16'sd3200;
+    wire signed [15:0] adc_diff     = adc_centered - adc_hist[3];
+    wire signed [15:0] enc_diff     = enc_raw - enc_hist[3];
+
+    // 积分累加临时变量 (防止溢出)
+    wire signed [16:0] next_int = x4_alpha_int + (enc_raw >>> 5); // 相当于 + x2_alpha * 0.03125
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            state_valid  <= 1'b0;
+            x0_theta     <= 16'sd0;
+            x1_theta_dot <= 16'sd0;
+            x2_alpha     <= 16'sd0;
+            x3_alpha_dot <= 16'sd0;
+            x4_alpha_int <= 16'sd0;
+            x5_u_prev    <= 16'sd0;
+            for (k = 0; k < 4; k = k + 1) begin
+                adc_hist[k] <= 16'sd0;
+                enc_hist[k] <= 16'sd0;
+            end
+        end else begin
+            state_valid <= 1'b0;
+            if (sample_tick) begin
+                // 1. 与 Python 完全一致的移位缩放 (转为 Q8.8)
+                x0_theta     <= adc_centered <<< 4;
+                x1_theta_dot <= adc_diff <<< 6;
+                x2_alpha     <= enc_raw;
+                x3_alpha_dot <= enc_diff <<< 4;
+                x5_u_prev    <= u_prev_in;
+
+                // 2. 旋臂位置积分限幅在 [-5.0, +5.0] (对应 Q8.8 的 [-1280, +1280])
+                if (next_int > 17'sd1280)
+                    x4_alpha_int <= 16'sd1280;
+                else if (next_int < -17'sd1280)
+                    x4_alpha_int <= -16'sd1280;
+                else
+                    x4_alpha_int <= next_int[15:0];
+
+                // 3. 更新历史移位寄存器
+                adc_hist[0] <= adc_centered;
+                enc_hist[0] <= enc_raw;
+                for (k = 1; k < 4; k = k + 1) begin
+                    adc_hist[k] <= adc_hist[k-1];
+                    enc_hist[k] <= enc_hist[k-1];
+                end
+
+                state_valid <= 1'b1; // 触发神经网络开始计算
+            end
+        end
+    end
+endmodule
+
+模块 2：6-32-32-1 神经网络硬件推理核 (mlp_controller.v)
+只占用 1 个 MULT18X18 DSP 和不到 3KB BSRAM，在 50MHz 时钟下耗时约 26 微秒 即可完成一次推理：
+module mlp_controller (
+    input  wire               clk,
+    input  wire               rst_n,
+    input  wire               start,       // 接 sensor_preproc 的 state_valid
+    input  wire signed [15:0] x0, x1, x2, x3, x4, x5,
+    output reg                done,
+    output reg  signed [15:0] u_out        // 输出控制量 Q8.8 (范围约 -2560 ~ +2560)
+);
+
+    // 1. 权重与偏置 ROM (Gowin 综合器自动推断为 BSRAM / SSRAM)
+    reg signed [15:0] fc1_w [0:191]; // 32 * 6
+    reg signed [15:0] fc1_b [0:31];
+    reg signed [15:0] fc2_w [0:1023]; // 32 * 32
+    reg signed [15:0] fc2_b [0:31];
+    reg signed [15:0] fc3_w [0:31];   // 1 * 32
+    reg signed [15:0] fc3_b [0:0];
+
+    initial begin
+        $readmemh("fc1_w.hex", fc1_w);
+        $readmemh("fc1_b.hex", fc1_b);
+        $readmemh("fc2_w.hex", fc2_w);
+        $readmemh("fc2_b.hex", fc2_b);
+        $readmemh("fc3_w.hex", fc3_w);
+        $readmemh("fc3_b.hex", fc3_b);
+    end
+
+    // 2. 层间特征缓存
+    reg signed [15:0] in_buf [0:5];
+    reg signed [15:0] h1_buf [0:31];
+    reg signed [15:0] h2_buf [0:31];
+
+    // 3. 状态机与乘累加寄存器
+    localparam IDLE    = 3'd0,
+               RUN_FC1 = 3'd1,
+               RUN_FC2 = 3'd2,
+               RUN_FC3 = 3'd3,
+               FINISH  = 3'd4;
+
+    reg [2:0]  state;
+    reg [5:0]  n_idx; // 当前计算的神经元索引 (0..31)
+    reg [5:0]  i_idx; // 当前累加的输入索引
+    reg signed [39:0] acc;
+
+    // 算术右移 8 位恢复 Q8.8，并做 ReLU 截位
+    wire signed [31:0] acc_shifted = acc >>> 8;
+    wire signed [15:0] relu_val = (acc_shifted < 0) ? 16'sd0 :
+                                  (acc_shifted > 32767) ? 16'sd32767 : acc_shifted[15:0];
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            state <= IDLE;
+            done  <= 1'b0;
+            u_out <= 16'sd0;
+            n_idx <= 6'd0;
+            i_idx <= 6'd0;
+            acc   <= 40'sd0;
+        end else begin
+            done <= 1'b0;
+            case (state)
+                IDLE: begin
+                    if (start) begin
+                        in_buf[0] <= x0; in_buf[1] <= x1; in_buf[2] <= x2;
+                        in_buf[3] <= x3; in_buf[4] <= x4; in_buf[5] <= x5;
+                        n_idx <= 6'd0;
+                        i_idx <= 6'd0;
+                        acc   <= {{16{fc1_b[0][15]}}, fc1_b[0], 8'd0};
+                        state <= RUN_FC1;
+                    end
+                end
+
+                RUN_FC1: begin
+                    if (i_idx < 6'd6) begin
+                        acc   <= acc + in_buf[i_idx] * fc1_w[n_idx * 6 + i_idx];
+                        i_idx <= i_idx + 1'b1;
+                    end else begin
+                        h1_buf[n_idx] <= relu_val;
+                        i_idx <= 6'd0;
+                        if (n_idx == 6'd31) begin
+                            n_idx <= 6'd0;
+                            acc   <= {{16{fc2_b[0][15]}}, fc2_b[0], 8'd0};
+                            state <= RUN_FC2;
+                        end else begin
+                            n_idx <= n_idx + 1'b1;
+                            acc   <= {{16{fc1_b[n_idx + 1][15]}}, fc1_b[n_idx + 1], 8'd0};
+                        end
+                    end
+                end
+
+                RUN_FC2: begin
+                    if (i_idx < 6'd32) begin
+                        acc   <= acc + h1_buf[i_idx] * fc2_w[(n_idx << 5) + i_idx];
+                        i_idx <= i_idx + 1'b1;
+                    end else begin
+                        h2_buf[n_idx] <= relu_val;
+                        i_idx <= 6'd0;
+                        if (n_idx == 6'd31) begin
+                            n_idx <= 6'd0;
+                            acc   <= {{16{fc3_b[0][15]}}, fc3_b[0], 8'd0};
+                            state <= RUN_FC3;
+                        end else begin
+                            n_idx <= n_idx + 1'b1;
+                            acc   <= {{16{fc2_b[n_idx + 1][15]}}, fc2_b[n_idx + 1], 8'd0};
+                        end
+                    end
+                end
+
+                RUN_FC3: begin
+                    if (i_idx < 6'd32) begin
+                        acc   <= acc + h2_buf[i_idx] * fc3_w[i_idx];
+                        i_idx <= i_idx + 1'b1;
+                    end else begin
+                        // 输出层不加 ReLU，限制在 [-2560, +2560] (即 ±10.0)
+                        if (acc_shifted > 2560)
+                            u_out <= 16'sd2560;
+                        else if (acc_shifted < -2560)
+                            u_out <= -16'sd2560;
+                        else
+                            u_out <= acc_shifted[15:0];
+                        state <= FINISH;
+                    end
+                end
+
+                FINISH: begin
+                    done  <= 1'b1;
+                    state <= IDLE;
+                end
+            endcase
+        end
+    end
+endmodule
+
+第五阶段：安全保护与上板调试清单（防止打坏机械结构）
+在顶层模块把 u_out 接给你的电机 PWM 驱动前，务必加上这三道安全锁：
+ * 大角度硬件断电保护：在 Verilog 顶层判断，只要 adc_raw < 12'd2700 || adc_raw > 12'd3700（摆杆倒下超过约 45^\circ），立刻强制令 pwm_duty = 0，并清零积分器 x4_alpha_int。只有当人工把摆杆扶正到 3150 ~ 3250 之间持续 0.5 秒后，才重新激活控制器。
+ * 首次上电先跑 ModelSim 10 微秒验证：在电脑上随便给定一组输入（比如 x0 = 16'sd160，其余为 0），对比 Python 里 model(obs) * 256 算出来的整数和 ModelSim 里 u_out 的输出，只要两者误差在 \pm 2 以内（定点截断误差），就可以直接综合上板。
+ * 调参手感微调：
+   * 如果上板后发现摆杆能立住，但电机有高频“滋滋”抖动声：把 Python 脚本里损失函数的 0.05 * ((u_cmd - u_prev) ** 2) 权重加大到 0.2，重新训练 30 秒生成 .hex。
+   * 如果发现零点漂移导致旋臂拉回中心的速度太慢：把 sensor_preproc.v 里的积分步长 enc_raw >>> 5 改成 enc_raw >>> 4（加快积分作用）。
+你想先针对你板子上的 PWM 满量程计数值对接一下后级驱动接口，还是先编写对应的 ModelSim 仿真测试激励（Testbench）？

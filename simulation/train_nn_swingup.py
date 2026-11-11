@@ -1,0 +1,155 @@
+# -*- coding: utf-8 -*-
+"""
+[阶段二扩展] J280 旋转倒立摆全圆周统一神经网络控制器 (7-32-32-1, Q8.8) 训练脚本
+================================================================================
+功能描述:
+  在阶段一平衡与定点自锁神经网络 (6-32-32-1) 验证通过的基础上，提供阶段二
+  从下垂态 (theta = pi) 自主起摆并无缝切入天顶直立平衡的全圆周统一神经网络训练。
+
+输入特征 (7 维有符号 16-bit Q8.8):
+  x0: sin(theta)           (64 点象限 LUT 量化, [-256, +256])
+  x1: cos(theta) - 1       (64 点象限 LUT 量化, 天顶为 0, 下垂为 -512)
+  x2: dtheta_q16 >>> 8     (摆杆角速度, 1 rad/s = 256 LSB)
+  x3: alpha_err_coarse     (转臂位置粗误差, 钳位 ±30°)
+  x4: dalpha               (转臂角速度)
+  x5: alpha_err_fine       (转臂靶心精细误差)
+  x6: u_prev_q88           (上一拍控制量记忆)
+"""
+
+from __future__ import annotations
+import os
+import math
+from typing import Tuple
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from nn_env import FurutaTorchEnv, sat_signed, rshift_signed_ste
+from train_nn_ctrl import FakeQuantLinearQ88
+
+
+def build_fullcircle_inputs_q88(
+    theta_rad: torch.Tensor,
+    dtheta_rad_s: torch.Tensor,
+    alpha_err_phys: torch.Tensor,
+    dalpha_phys_s: torch.Tensor,
+    u_prev_q88: torch.Tensor,
+) -> torch.Tensor:
+    """
+    构造 7 维全圆周连续无奇异点 Q8.8 输入特征 (模拟 64 点 LUT 角度量化)
+    """
+    # 模拟 8-bit (256 点全圆周 / 64 点单象限) LUT 角度量化
+    lut_step = (2.0 * math.pi) / 256.0
+    theta_q = theta_rad + (torch.round(theta_rad / lut_step) * lut_step - theta_rad).detach()
+
+    sin_th_q88 = sat_signed(torch.sin(theta_q) * 256.0, -256, 256)
+    cos_m1_q88 = sat_signed((torch.cos(theta_q) - 1.0) * 256.0, -512, 0)
+    dtheta_q88 = sat_signed(dtheta_rad_s * 256.0, -32768, 32767)
+
+    alpha_err_ctrl_q16 = alpha_err_phys * 17039.36
+    dalpha_ctrl_q16 = dalpha_phys_s * 17039.36
+
+    alpha_clamped = torch.clamp(alpha_err_ctrl_q16, -8922.0, 8922.0)
+    x3 = sat_signed(rshift_signed_ste(alpha_clamped, 4), -32768, 32767)
+    x4 = sat_signed(rshift_signed_ste(dalpha_ctrl_q16, 6), -32768, 32767)
+    x5 = sat_signed(rshift_signed_ste(alpha_err_ctrl_q16, 2), -1024, 1024)
+    x6 = sat_signed(u_prev_q88, -2560, 2560)
+
+    return torch.stack([sin_th_q88, cos_m1_q88, dtheta_q88, x3, x4, x5, x6], dim=-1)
+
+
+class FullCircleMLPControllerQ88(nn.Module):
+    """7 -> 32 -> 32 -> 1 全圆周起摆+平衡定点 Q8.8 神经网络"""
+
+    def __init__(self):
+        super().__init__()
+        self.fc1 = FakeQuantLinearQ88(7, 32)
+        self.fc2 = FakeQuantLinearQ88(32, 32)
+        self.fc3 = FakeQuantLinearQ88(32, 1)
+
+    def forward(self, x_q88: torch.Tensor) -> torch.Tensor:
+        h1 = sat_signed(F.relu(self.fc1(x_q88)), 0, 32767)
+        h2 = sat_signed(F.relu(self.fc2(h1)), 0, 32767)
+        u_out = sat_signed(self.fc3(h2).squeeze(-1), -2560, 2560)
+        return u_out
+
+
+def hybrid_swingup_balance_expert_q88(
+    theta_rad: torch.Tensor,
+    dtheta_rad_s: torch.Tensor,
+    alpha_err_phys: torch.Tensor,
+    dalpha_phys_s: torch.Tensor,
+    u_prev_q88: torch.Tensor,
+) -> torch.Tensor:
+    """
+    结合能量泵起摆 (swing_up_ctrl.v) 与天顶软捕获平衡的统一连续专家策略
+    """
+    # 将角度折算至 [-pi, pi]
+    th_wrap = torch.atan2(torch.sin(theta_rad), torch.cos(theta_rad))
+
+    # 1. 天顶平衡控制律 (|theta| < 22° 内主导)
+    v_bal = (
+        24.5 * th_wrap
+        + 2.35 * dtheta_rad_s
+        + 1.10 * torch.clamp(alpha_err_phys, -0.52, 0.52)
+        + 1.45 * dalpha_phys_s
+    )
+
+    # 2. 能量泵起摆控制律 + 转臂居中回拉约束
+    # E_norm = 0.5 * (dtheta / w0)^2 + (cos(theta) - 1), w0 ≈ 8.06 rad/s
+    w0 = 8.06
+    e_norm = 0.5 * ((dtheta_rad_s / w0) ** 2) + (torch.cos(th_wrap) - 1.0)
+    # 当 e_norm < 0 (能量不足) 时，沿 dtheta * cos(theta) 反方向加速转臂注入机械能
+    phase = torch.tanh(4.0 * dtheta_rad_s * torch.cos(th_wrap))
+    v_pump = -5.5 * torch.tanh(-2.5 * e_norm) * phase - 1.8 * alpha_err_phys - 0.9 * dalpha_phys_s
+
+    # 3. 高斯软捕获门控平滑融合
+    gate_upright = torch.exp(-((th_wrap / 0.30) ** 2))
+    v_cmd = gate_upright * v_bal + (1.0 - gate_upright) * v_pump
+    v_smooth = 0.85 * v_cmd + 0.15 * (u_prev_q88 / 213.333)
+    return torch.clamp(v_smooth * (2560.0 / 12.0), -2560.0, 2560.0)
+
+
+def train_fullcircle_swingup(epochs: int = 600) -> FullCircleMLPControllerQ88:
+    device = torch.device("cpu")
+    model = FullCircleMLPControllerQ88().to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=3e-3, weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=2e-4)
+
+    print("=== [Stage 2 Extension] 训练 7-32-32-1 全圆周自主起摆+平衡统一神经网络 ===")
+    for ep in range(1, epochs + 1):
+        # 50% 采样全圆周起摆区 [-pi, pi], 50% 采样天顶捕获与平衡区 [-0.45, +0.45]
+        n_half = 2048
+        th_swing = torch.empty(n_half, device=device).uniform_(-math.pi, math.pi)
+        th_bal = torch.empty(n_half, device=device).uniform_(-0.45, 0.45)
+        th = torch.cat([th_swing, th_bal])
+
+        dth = torch.empty(2 * n_half, device=device).uniform_(-10.0, 10.0)
+        ea = torch.empty(2 * n_half, device=device).uniform_(-1.5, 1.5)
+        da = torch.empty(2 * n_half, device=device).uniform_(-3.5, 3.5)
+        up = torch.empty(2 * n_half, device=device).uniform_(-2560.0, 2560.0)
+
+        x_q88 = build_fullcircle_inputs_q88(th, dth, ea, da, up)
+        y_q88 = hybrid_swingup_balance_expert_q88(th, dth, ea, da, up)
+
+        pred_q88 = model(x_q88)
+        loss = torch.mean(((pred_q88 - y_q88) / 256.0) ** 2)
+
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+        scheduler.step()
+
+        if ep % 150 == 0 or ep == 1:
+            mae_pwm = torch.mean(torch.abs(pred_q88 - y_q88)).item() * (1000.0 / 2560.0)
+            print(f"  Epoch {ep:4d}/{epochs} | Loss: {loss.item():.4f} | MAE: {mae_pwm:.2f} PWM")
+
+    ckpt_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mlp_swingup_q88.pt")
+    torch.save({"model_state_dict": model.state_dict()}, ckpt_path)
+    print(f"Saved full-circle swing-up NN checkpoint to {ckpt_path}")
+    return model
+
+
+if __name__ == "__main__":
+    train_fullcircle_swingup()
