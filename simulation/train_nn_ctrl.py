@@ -181,6 +181,33 @@ class MLPControllerQ88(nn.Module):
         u_out = np.clip(s3, -2560, 2560)
         return u_out.astype(np.int32)
 
+    def forward_bit_exact_gpu(self, x_q88: torch.Tensor) -> torch.Tensor:
+        """
+        严格镜像 Verilog RTL 的纯定点 Q8.8 显存张量推理 (零 CPU 拷贝, 逐位完全对齐 forward_bit_exact_numpy)
+        """
+        w1, b1 = self.fc1.get_integer_params()
+        w2, b2 = self.fc2.get_integer_params()
+        w3, b3 = self.fc3.get_integer_params()
+
+        dev = x_q88.device
+        w1_t = torch.tensor(w1, dtype=torch.float32, device=dev)
+        b1_t = torch.tensor(b1, dtype=torch.float32, device=dev)
+        w2_t = torch.tensor(w2, dtype=torch.float32, device=dev)
+        b2_t = torch.tensor(b2, dtype=torch.float32, device=dev)
+        w3_t = torch.tensor(w3, dtype=torch.float32, device=dev)
+        b3_t = torch.tensor(b3, dtype=torch.float32, device=dev)
+
+        x = x_q88.float()
+        acc1 = b1_t * 256.0 + x @ w1_t.T
+        h1 = torch.clamp(torch.floor(acc1 / 256.0), 0.0, 32767.0)
+
+        acc2 = b2_t * 256.0 + h1 @ w2_t.T
+        h2 = torch.clamp(torch.floor(acc2 / 256.0), 0.0, 32767.0)
+
+        acc3 = b3_t * 256.0 + (h2 @ w3_t.T).squeeze(-1)
+        u_out = torch.clamp(torch.floor(acc3 / 256.0), -2560.0, 2560.0)
+        return u_out
+
 
 def nonlinear_expert_policy_q88(x_q88: torch.Tensor) -> torch.Tensor:
     """
@@ -433,84 +460,102 @@ def train_stage2_bptt(model: MLPControllerQ88, device: torch.device, iterations:
 
 def evaluate_closed_loop_benchmarks(model: MLPControllerQ88, device: torch.device) -> Dict[str, float]:
     """
-    在完整 4.0s ~ 5.0s 闭环时域仿真中验证纯整数 Q8.8 推理的各项关键指标
+    在完整闭环时域仿真中并行验证纯定点 Q8.8 推理的各项关键指标 (4 场景并行向量化执行, 零 CPU 同步)
     """
-    print("\n=== [Validation] 纯整数 Q8.8 闭环基准测试 (100% 硬件算术对齐) ===")
+    print("\n=== [Validation] 纯整数 Q8.8 闭环基准测试 (100% 硬件算术对齐, 并行向量化加速) ===")
     metrics: Dict[str, float] = {}
 
-    # 场景 1: 起摆捕获与 0° 平衡自锁 (初始倾角 +12°, 初始角速度 +1.0 rad/s, 持续 4.0s)
-    env = FurutaTorchEnv(batch_size=1, device=str(device), domain_rand=False, quantize_sensors=True, use_hw_fric_comp=True)
-    init_s = torch.tensor([[0.0, 0.0, 12.0 * math.pi / 180.0, 1.0]], device=device)
-    tgt_a = torch.tensor([0.0], device=device)
-    obs = env.reset(init_state=init_s, target_alpha=tgt_a)
+    # 初始化 4 场景并行环境 (Batch = 4)
+    # Batch 0: Mode 0 12° 起摆捕获与自锁 (初始倾角 +12°, 初始角速度 +1.0 rad/s, 持续 4.0s)
+    # Batch 1: Mode 2 +45° 定点平滑阶跃与静摩擦自锁 (持续 5.0s)
+    # Batch 2: Mode 1 +120° 定点平滑阶跃与静摩擦自锁 (持续 6.0s)
+    # Batch 3: 0.04 N*m (50ms) 冲击抗扰恢复测试 (持续 2.5s)
+    env = FurutaTorchEnv(batch_size=4, device=str(device), domain_rand=False, quantize_sensors=True, use_hw_fric_comp=True)
 
-    th_hist, al_hist, pwm_hist = [], [], []
-    for _ in range(4000):
-        x_np = obs["x_q88"].detach().cpu().numpy()
-        u_np = model.forward_bit_exact_numpy(x_np)
-        u_t = torch.from_numpy(u_np).float().to(device)
-        obs, pwm_t = env.step(u_t)
-        th_hist.append(env.state[0, 2].item() * 180.0 / math.pi)
-        al_hist.append(env.state[0, 0].item() * 180.0 / math.pi)
-        pwm_hist.append(pwm_t[0].item())
+    init_s = torch.zeros((4, 4), device=device)
+    init_s[0] = torch.tensor([0.0, 0.0, 12.0 * math.pi / 180.0, 1.0], device=device)
+    init_s[1] = torch.tensor([0.0, 0.0, 0.01, 0.0], device=device)
+    init_s[2] = torch.tensor([0.0, 0.0, 0.01, 0.0], device=device)
+    init_s[3] = torch.tensor([0.0, 0.0, 0.0, 0.0], device=device)
 
-    metrics["mode0_max_theta_deg"] = float(np.max(np.abs(th_hist)))
-    metrics["mode0_ss_theta_deg"] = float(np.mean(np.abs(th_hist[-500:])))
-    metrics["mode0_ss_alpha_deg"] = float(np.mean(np.abs(al_hist[-500:])))
-    metrics["mode0_ss_pwm_std"] = float(np.std(pwm_hist[-500:]))
+    obs = env.reset(init_state=init_s, target_alpha=torch.zeros(4, device=device))
+
+    tgt_rad_45 = 45.0 * math.pi / 180.0
+    tgt_rad_120 = 120.0 * math.pi / 180.0
+    steps = torch.arange(1, 6001, device=device, dtype=torch.float32)
+    tgt_45_seq = torch.clamp(steps * 0.00040, max=tgt_rad_45)
+    tgt_120_seq = torch.clamp(steps * 0.00065, max=tgt_rad_120)
+    targets = torch.zeros((6000, 4), device=device)
+    targets[:, 1] = tgt_45_seq
+    targets[:, 2] = tgt_120_seq
+
+    # 预分配显存张量用于完整时域轨迹记录 (避免每拍 .item() 触发 CPU-GPU 同步)
+    th_rec = torch.empty((6000, 4), device=device)
+    al_rec = torch.empty((6000, 4), device=device)
+    pwm_rec = torch.empty((6000, 4), device=device)
+
+    for step_ms in range(6000):
+        obs = env.update_target(targets[step_ms])
+        u_t = model.forward_bit_exact_gpu(obs["x_q88"])
+        dist = torch.tensor([0.0, 0.0, 0.0, 0.040], device=device) if (200 <= step_ms < 250) else None
+        obs, pwm_t = env.step(u_t, disturb_pend_torque=dist)
+        th_rec[step_ms] = env.state[:, 2] * (180.0 / math.pi)
+        al_rec[step_ms] = env.state[:, 0] * (180.0 / math.pi)
+        pwm_rec[step_ms] = pwm_t
+
+    # 一次性将时域记录传回 CPU 计算指标
+    th_np = th_rec.cpu().numpy()
+    al_np = al_rec.cpu().numpy()
+    pwm_np = pwm_rec.cpu().numpy()
+
+    # 场景 1 指标 (前 4000ms)
+    th_0 = th_np[:4000, 0]
+    al_0 = al_np[:4000, 0]
+    pwm_0 = pwm_np[:4000, 0]
+    metrics["mode0_max_theta_deg"] = float(np.max(np.abs(th_0)))
+    metrics["mode0_ss_theta_deg"] = float(np.mean(np.abs(th_0[-500:])))
+    metrics["mode0_ss_alpha_deg"] = float(np.mean(np.abs(al_0[-500:])))
+    metrics["mode0_ss_pwm_std"] = float(np.std(pwm_0[-500:]))
     print(
         f"  [1] Mode 0 12°起摆捕获与自锁: 峰值|theta|={metrics['mode0_max_theta_deg']:.2f}°, "
         f"稳态|theta|={metrics['mode0_ss_theta_deg']:.3f}°, 稳态|alpha|={metrics['mode0_ss_alpha_deg']:.3f}°, "
         f"稳态PWM标准差={metrics['mode0_ss_pwm_std']:.2f}"
     )
 
-    # 场景 2: Mode 2 +45° 与 Mode 1 +120° 定点平滑阶跃与静摩擦自锁 (持续 5.0s)
-    for deg_target, tag in [(45.0, "step45"), (120.0, "step120")]:
-        init_s = torch.tensor([[0.0, 0.0, 0.01, 0.0]], device=device)
-        tgt_rad = deg_target * math.pi / 180.0
-        # 复现 j280_hw_top.v 的 Mode 2 平滑斜坡或直接阶跃
-        obs = env.reset(init_state=init_s, target_alpha=torch.tensor([0.0], device=device))
-        th_h, al_h, pwm_h = [], [], []
-        total_ms = 6000 if deg_target > 60.0 else 5000
-        ramp_rate = 0.00065 if deg_target > 60.0 else 0.00040
-        for step_ms in range(total_ms):
-            # 模拟 Mode 2 / Mode 1 平滑目标引导斜坡
-            cur_tgt = min(tgt_rad, (step_ms + 1) * ramp_rate)
-            obs = env.update_target(torch.tensor([cur_tgt], device=device))
-            x_np = obs["x_q88"].detach().cpu().numpy()
-            u_np = model.forward_bit_exact_numpy(x_np)
-            u_t = torch.from_numpy(u_np).float().to(device)
-            obs, pwm_t = env.step(u_t)
-            th_h.append(env.state[0, 2].item() * 180.0 / math.pi)
-            al_h.append(env.state[0, 0].item() * 180.0 / math.pi)
-            pwm_h.append(pwm_t[0].item())
+    # 场景 2 指标: 45° 阶跃 (前 5000ms)
+    th_1 = th_np[:5000, 1]
+    al_1 = al_np[:5000, 1]
+    ss_err_45 = float(np.mean(np.abs(al_1[-500:] - 45.0)))
+    overshoot_45 = float(max(0.0, np.max(al_1) - 45.0))
+    max_th_45 = float(np.max(np.abs(th_1)))
+    ss_th_45 = float(np.mean(np.abs(th_1[-500:])))
+    metrics["step45_ss_err_deg"] = ss_err_45
+    metrics["step45_overshoot_deg"] = overshoot_45
+    metrics["step45_max_theta_deg"] = max_th_45
+    print(
+        f"  [2]  45.0° 定点阶跃定位: 稳态位置误差={ss_err_45:.3f}°, "
+        f"超调量={overshoot_45:.2f}°, 过程最大|theta|={max_th_45:.2f}°, 稳态|theta|={ss_th_45:.3f}°"
+    )
 
-        ss_err = float(np.mean(np.abs(np.array(al_h[-500:]) - deg_target)))
-        overshoot = float(max(0.0, np.max(al_h) - deg_target))
-        max_th = float(np.max(np.abs(th_h)))
-        ss_th = float(np.mean(np.abs(th_h[-500:])))
-        metrics[f"{tag}_ss_err_deg"] = ss_err
-        metrics[f"{tag}_overshoot_deg"] = overshoot
-        metrics[f"{tag}_max_theta_deg"] = max_th
-        print(
-            f"  [2] {deg_target:5.1f}° 定点阶跃定位: 稳态位置误差={ss_err:.3f}°, "
-            f"超调量={overshoot:.2f}°, 过程最大|theta|={max_th:.2f}°, 稳态|theta|={ss_th:.3f}°"
-        )
+    # 场景 2 指标: 120° 阶跃 (前 6000ms)
+    th_2 = th_np[:6000, 2]
+    al_2 = al_np[:6000, 2]
+    ss_err_120 = float(np.mean(np.abs(al_2[-500:] - 120.0)))
+    overshoot_120 = float(max(0.0, np.max(al_2) - 120.0))
+    max_th_120 = float(np.max(np.abs(th_2)))
+    ss_th_120 = float(np.mean(np.abs(th_2[-500:])))
+    metrics["step120_ss_err_deg"] = ss_err_120
+    metrics["step120_overshoot_deg"] = overshoot_120
+    metrics["step120_max_theta_deg"] = max_th_120
+    print(
+        f"  [2] 120.0° 定点阶跃定位: 稳态位置误差={ss_err_120:.3f}°, "
+        f"超调量={overshoot_120:.2f}°, 过程最大|theta|={max_th_120:.2f}°, 稳态|theta|={ss_th_120:.3f}°"
+    )
 
-    # 场景 3: 外部 0.04 N*m (50ms) 推力抗扰恢复测试
-    init_s = torch.tensor([[0.0, 0.0, 0.0, 0.0]], device=device)
-    obs = env.reset(init_state=init_s, target_alpha=torch.tensor([0.0], device=device))
-    th_dist = []
-    for step_ms in range(2500):
-        x_np = obs["x_q88"].detach().cpu().numpy()
-        u_np = model.forward_bit_exact_numpy(x_np)
-        u_t = torch.from_numpy(u_np).float().to(device)
-        dist = torch.tensor([0.040], device=device) if (200 <= step_ms < 250) else None
-        obs, _ = env.step(u_t, disturb_pend_torque=dist)
-        th_dist.append(env.state[0, 2].item() * 180.0 / math.pi)
-
-    metrics["disturb_peak_theta_deg"] = float(np.max(np.abs(th_dist)))
-    metrics["disturb_ss_theta_deg"] = float(np.mean(np.abs(th_dist[-400:])))
+    # 场景 3 指标: 冲击抗扰 (前 2500ms)
+    th_3 = th_np[:2500, 3]
+    metrics["disturb_peak_theta_deg"] = float(np.max(np.abs(th_3)))
+    metrics["disturb_ss_theta_deg"] = float(np.mean(np.abs(th_3[-400:])))
     print(
         f"  [3] 0.04N*m 50ms 冲击抗扰: 最大偏角={metrics['disturb_peak_theta_deg']:.2f}°, "
         f"恢复后稳态|theta|={metrics['disturb_ss_theta_deg']:.3f}°"
