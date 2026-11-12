@@ -164,7 +164,7 @@ class FurutaTorchEnv:
         domain_rand: bool = True,
         quantize_sensors: bool = True,
         use_hw_fric_comp: bool = True,
-        deadzone_rad: float = 0.0785398,  # ±4.5° 真实硬件 Mode 0 静摩擦自锁死区 (ARM_DEADZONE_MODE0_Q16)
+        deadzone_rad: float = 0.0,  # 默认关闭外置死区，将完整原始误差直接送入 x2 与 x4 精细通道 (与硬件 nn_state_preproc.v 100% 对齐)
     ):
         self.batch_size = batch_size
         self.device = torch.device(device)
@@ -261,19 +261,25 @@ class FurutaTorchEnv:
             self.theta_zero_bias = torch.zeros(B, device=dev)
 
         # 初始化硬件滤波流水线历史状态 (对齐 angle_sensor_reader.v & j280_hw_top.v)
+        # 用与传感器量化对齐的初值初始化历史队列，消除前 8~16ms 虚假的量化阶跃速度尖峰
+        adc_step_rad = (2.0 * math.pi) / 1024.0
+        enc_step_rad = (2.0 * math.pi) / 1040.0
         theta_init = self.state[:, 2] + self.theta_zero_bias
         dtheta_init = self.state[:, 3]
         alpha_init = self.state[:, 0]
         dalpha_init = self.state[:, 1]
 
+        theta_hist_raw = [theta_init - dtheta_init * (i * self.Ts) for i in range(8)]
+        alpha_hist_raw = [alpha_init - dalpha_init * (i * self.Ts) for i in range(16)]
+
         # 4点滑动均值历史 (j280_hw_top.v: theta_pipe_mode0[0:3])
-        self.theta_ma4_hist = [theta_init.clone() for _ in range(4)]
+        self.theta_ma4_hist = [self._quantize_ste(theta_hist_raw[i], adc_step_rad) for i in range(4)]
         # 8点差分 FIR 历史 (angle_sensor_reader.v: theta_hist[0:7])
-        self.theta_fir8_hist = [theta_init - dtheta_init * (i * self.Ts) for i in range(1, 9)]
+        self.theta_fir8_hist = [self._quantize_ste(theta_hist_raw[i], adc_step_rad) for i in range(8)]
         self.dtheta_iir = dtheta_init.clone()
 
         # 16点编码器差分历史 (encoder_quad_reader.v: pulse_hist[0:15])
-        self.alpha_fir16_hist = [alpha_init - dalpha_init * (i * self.Ts) for i in range(1, 17)]
+        self.alpha_fir16_hist = [self._quantize_ste(alpha_hist_raw[i], enc_step_rad) for i in range(16)]
         self.dalpha_iir = dalpha_init.clone()
 
         # 上一拍控制量记忆 (模拟 1ms 采样-输出延迟 z^-1 与 u_prev_q88)
@@ -430,28 +436,37 @@ class FurutaTorchEnv:
         b_emf = (self.Kt_nom * self.Kb_nom / self.Rm_nom) * self.motor_gain_scale
         tau_motor = km * v_eff - b_emf * dalpha
 
-        # 库仑静摩擦 + 黏性摩擦 (与 dynamics.py / furuta_plant_model.v 严格一致)
-        tau_coulomb = self.tau_c * torch.tanh(50.0 * dalpha)
-
         J0 = self.J1 + self.m2_nom * (self.L1 ** 2)
         Jp = self.Jp_nom
         m11 = J0 + Jp * (sin_th ** 2)
         m12 = self.m2_nom * self.L1 * self.l2 * cos_th
         m22 = Jp
 
-        f1 = (
-            tau_motor
-            - self.b1 * dalpha
-            - tau_coulomb
-            - Jp * sin_2th * dalpha * dtheta
-            + self.m2_nom * self.L1 * self.l2 * sin_th * (dtheta ** 2)
-        )
+        # 计算摆杆广义动力学受力 f2 (含重力、离心力、阻尼与外部扰动力矩)
         f2 = (
             self.m2_nom * self.g * self.l2 * sin_th
             + 0.5 * Jp * sin_2th * (dalpha ** 2)
             - self.b2_nom * dtheta
             + (disturb_pend_torque if disturb_pend_torque is not None else 0.0)
         )
+
+        # 不含干摩擦时的转臂合力矩 f1_no_fric
+        f1_no_fric = (
+            tau_motor
+            - self.b1 * dalpha
+            - Jp * sin_2th * dalpha * dtheta
+            + self.m2_nom * self.L1 * self.l2 * sin_th * (dtheta ** 2)
+        )
+
+        # Karnopp 可微静摩擦自锁 (Stiction) + 库仑动摩擦模型 (STE):
+        # 计算转臂净驱动力矩 (扣除摆杆惯性反作用力矩 (m12 / m22) * f2)
+        net_arm_drive = f1_no_fric - (m12 / m22) * f2
+        is_stiction = (torch.abs(dalpha) < 0.008) & (torch.abs(net_arm_drive) <= self.tau_c)
+        tau_coulomb_dynamic = self.tau_c * torch.tanh(80.0 * dalpha)
+        tau_coulomb_stiction = torch.clamp(net_arm_drive, -self.tau_c, self.tau_c)
+        tau_coulomb = torch.where(is_stiction, tau_coulomb_stiction, tau_coulomb_dynamic)
+
+        f1 = f1_no_fric - tau_coulomb
 
         det = m11 * m22 - m12 * m12
         ddalpha = (m22 * f1 - m12 * f2) / det

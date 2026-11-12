@@ -14,6 +14,7 @@ import struct
 import threading
 import argparse
 from collections import deque
+import numpy as np
 import serial
 
 # Protocol Sync Bytes & Commands
@@ -275,6 +276,12 @@ def run_online_tuner(port: str = "COM11", auto_lock: bool = True):
     current_weights = load_hex_weights()
     print("Baseline weights loaded: 1313 parameters ready.")
 
+    # 提取第一层权重矩阵 W1 (32, 6) 与偏置 b1 (32,)
+    w1_mat = np.array(current_weights['fc1_w'], dtype=np.int32).reshape(32, 6)
+    b1_vec = np.array(current_weights['fc1_b'], dtype=np.int32)
+    # 保持 fc3_b = [0] 不变，彻底杜绝破坏静音自锁死区窗口
+    current_weights['fc3_b'] = [0]
+
     time.sleep(1.0)
     st = bridge.get_stats(1.0)
     print(f"Initial State: FSM={st['fsm']} | Mode={'NN' if st['nn_en'] else 'LQR'} | ActiveBank={st['active_bank']}")
@@ -318,19 +325,18 @@ def run_online_tuner(port: str = "COM11", auto_lock: bool = True):
                 if quiet_pct >= 85.0 and abs(stats['drift_rate']) < 0.3:
                     print("  ==> [STATUS: LOCKED] Static friction self-locking achieved! Arm is stationary at setpoint.")
                 elif abs(mean_pwm) > 3.0:
-                    # PWM-to-Q8.8 bias scale: 1 PWM ≈ 2.56 Q8.8 units
-                    # Shift output bias to center control effort around 0
-                    delta_b3 = -int(round(mean_pwm * 1.5))
-                    delta_b3 = max(-40, min(40, delta_b3))  # clamp step size for safe adaptation
+                    # 采用输入零点水平平移法则 (等价更新 Layer 1 偏置 fc1_b，保持死区平台形状不变):
+                    # 估计摆杆零位偏移 delta_x0 (Q8.8 单位): 1 LSB_x0 ≈ 1.0 PWM
+                    delta_x0 = float(np.clip(mean_pwm * 0.8, -15.0, 15.0))
+                    # 投影至 Layer 1 的 32 个神经元偏置: delta_b1 = -round(W1[:, 0] * delta_x0 / 256.0)
+                    delta_b1 = np.round(-(w1_mat[:, 0].astype(np.float64) * delta_x0) / 256.0).astype(np.int32)
+                    b1_vec = np.clip(b1_vec + delta_b1, -16384, 16383)
+                    current_weights['fc1_b'] = b1_vec.tolist()
 
-                    old_b3 = current_weights['fc3_b'][0]
-                    new_b3 = old_b3 + delta_b3
-                    current_weights['fc3_b'][0] = new_b3
-
-                    print(f"  --> [TUNE] Trimming FC3 bias: {old_b3} -> {new_b3} (delta={delta_b3}) to suppress PWM offset...")
-                    # Upload to inactive bank
-                    bridge.upload_layer(inactive_bank, LAYER_FC3_B, current_weights['fc3_b'])
-                    # Atomic hot switch
+                    print(f"  --> [TUNE] Shifting Layer 1 bias for delta_x0={delta_x0:+.2f} (mean_pwm={mean_pwm:+.1f}) to center stiction window...")
+                    # fc1_b 仅 32 个字 (64 字节)，正好装入 1 个串口分块包 (6ms 极速下发)
+                    bridge.upload_layer(inactive_bank, LAYER_FC1_B, current_weights['fc1_b'])
+                    # 发送原子切换指令
                     bridge.switch_bank(inactive_bank)
                     print(f"  --> [HOT-SWITCH] Switched active bank to Bank {inactive_bank}. Validating next window...")
                     time.sleep(1.0)

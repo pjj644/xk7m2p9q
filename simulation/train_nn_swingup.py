@@ -39,12 +39,13 @@ def build_fullcircle_inputs_q88(
     """
     构造 7 维全圆周连续无奇异点 Q8.8 输入特征 (模拟 64 点 LUT 角度量化)
     """
-    # 模拟 8-bit (256 点全圆周 / 64 点单象限) LUT 角度量化
-    lut_step = (2.0 * math.pi) / 256.0
+    # 模拟 10-bit (1024 点全圆周 / 256 点单象限) 高精度角度量化
+    lut_step = (2.0 * math.pi) / 1024.0
     theta_q = theta_rad + (torch.round(theta_rad / lut_step) * lut_step - theta_rad).detach()
 
-    sin_th_q88 = sat_signed(torch.sin(theta_q) * 256.0, -256, 256)
-    cos_m1_q88 = sat_signed((torch.cos(theta_q) - 1.0) * 256.0, -512, 0)
+    # 将 sin(theta) 缩放比例从 * 256.0 提升至 * 2048.0 (Q4.11 定点标度，天顶附近与 Stage 1 对齐，分辨率 0.028°/LSB)
+    sin_th_q88 = sat_signed(torch.sin(theta_q) * 2048.0, -32768, 32767)
+    cos_m1_q88 = sat_signed((torch.cos(theta_q) - 1.0) * 2048.0, -4096, 0)
     dtheta_q88 = sat_signed(dtheta_rad_s * 256.0, -32768, 32767)
 
     alpha_err_ctrl_q16 = alpha_err_phys * 17039.36
@@ -111,8 +112,8 @@ def hybrid_swingup_balance_expert_q88(
     v_pump_raw = -5.5 * pump_energy_gate * phase
 
     # 静止下垂态 (theta ≈ pi, dtheta ≈ 0) 起摆死锁消除:
-    # 模拟硬件 swing_up_ctrl.v is_dead_center 踢摆脉冲 (+18 rad/s^2 ≈ 3.8V)
-    is_dead_center = torch.exp(-((dtheta_rad_s / 0.25) ** 2)) * torch.exp(-(((torch.abs(th_wrap) - math.pi) / 0.45) ** 2))
+    # 采用总机械能门控 (仅当 e_norm < -1.98 即极接近下垂静止最低能量时才触发 kick，回摆反转顶点绝不误刹车)
+    is_dead_center = torch.sigmoid((-1.98 - e_norm) * 50.0)
     v_kick = 3.8 * torch.where(torch.sin(th_wrap) < -0.02, -torch.ones_like(th_wrap), torch.ones_like(th_wrap))
     v_pump_acc = (1.0 - is_dead_center) * v_pump_raw + is_dead_center * v_kick
 
@@ -128,7 +129,8 @@ def hybrid_swingup_balance_expert_q88(
 
 
 def train_fullcircle_swingup(epochs: int = 600) -> FullCircleMLPControllerQ88:
-    device = torch.device("cpu")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Using device: {device} ({torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU'})")
     model = FullCircleMLPControllerQ88().to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=3e-3, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=2e-4)
@@ -164,6 +166,36 @@ def train_fullcircle_swingup(epochs: int = 600) -> FullCircleMLPControllerQ88:
     ckpt_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mlp_swingup_q88.pt")
     torch.save({"model_state_dict": model.state_dict()}, ckpt_path)
     print(f"Saved full-circle swing-up NN checkpoint to {ckpt_path}")
+
+    # 闭环 3.5s 时域起摆+平衡捕获仿真验证 (从下垂静止态 theta=pi, dtheta=0 出发)
+    print("\n--- [Validation] 闭环 3.5s 全圆周自主起摆仿真测试 ---")
+    env = FurutaTorchEnv(batch_size=1, device=str(device), domain_rand=False, quantize_sensors=True, use_hw_fric_comp=True)
+    init_s = torch.tensor([[0.0, 0.0, math.pi, 0.0]], device=device)
+    obs = env.reset(init_state=init_s, target_alpha=torch.tensor([0.0], device=device))
+    u_prev = torch.zeros(1, device=device)
+    th_hist = []
+    for step in range(3500):
+        th_val = env.state[0, 2]
+        dth_val = env.state[0, 3]
+        ea_val = env.state[0, 0] - env.applied_target_alpha[0]
+        da_val = env.state[0, 1]
+        x_fc = build_fullcircle_inputs_q88(
+            th_val.unsqueeze(0),
+            dth_val.unsqueeze(0),
+            ea_val.unsqueeze(0),
+            da_val.unsqueeze(0),
+            u_prev,
+        )
+        with torch.no_grad():
+            u_pred = model(x_fc)
+        obs, pwm = env.step(u_pred)
+        u_prev = u_pred
+        th_deg = ((env.state[0, 2].item() + math.pi) % (2.0 * math.pi) - math.pi) * 180.0 / math.pi
+        th_hist.append(abs(th_deg))
+
+    min_th = min(th_hist)
+    final_th = np.mean(th_hist[-500:])
+    print(f"  起摆最高点接近天顶距离: {min_th:.2f}°, 最终稳态|theta|: {final_th:.2f}°")
     return model
 
 
