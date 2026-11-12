@@ -269,11 +269,11 @@ class FurutaTorchEnv:
         # 4点滑动均值历史 (j280_hw_top.v: theta_pipe_mode0[0:3])
         self.theta_ma4_hist = [theta_init.clone() for _ in range(4)]
         # 8点差分 FIR 历史 (angle_sensor_reader.v: theta_hist[0:7])
-        self.theta_fir8_hist = [theta_init - dtheta_init * (i * self.Ts) for i in range(8)]
+        self.theta_fir8_hist = [theta_init - dtheta_init * (i * self.Ts) for i in range(1, 9)]
         self.dtheta_iir = dtheta_init.clone()
 
         # 16点编码器差分历史 (encoder_quad_reader.v: pulse_hist[0:15])
-        self.alpha_fir16_hist = [alpha_init - dalpha_init * (i * self.Ts) for i in range(16)]
+        self.alpha_fir16_hist = [alpha_init - dalpha_init * (i * self.Ts) for i in range(1, 17)]
         self.dalpha_iir = dalpha_init.clone()
 
         # 上一拍控制量记忆 (模拟 1ms 采样-输出延迟 z^-1 与 u_prev_q88)
@@ -313,8 +313,33 @@ class FurutaTorchEnv:
         dtheta_raw = (theta_meas - theta_old8) * 125.0  # / 8ms
         self.dtheta_iir = self.dtheta_iir + 0.35 * (dtheta_raw - self.dtheta_iir)
 
-        theta_deadzone = theta_ma4
-        dtheta_soft = self.dtheta_iir
+        # 摆杆软死区 (THETA_DEADZONE_1LSB_Q16 = 515, ~0.450°)
+        # 对齐 j280_hw_top.v: theta_err_mode0_deadzone
+        theta_dz_rad = 515.0 / 65536.0
+        theta_deadzone = torch.where(
+            theta_ma4 > theta_dz_rad,
+            theta_ma4 - theta_dz_rad,
+            torch.where(
+                theta_ma4 < -theta_dz_rad,
+                theta_ma4 + theta_dz_rad,
+                torch.zeros_like(theta_ma4),
+            ),
+        )
+
+        # 摆杆微动角速度软衰减 (dtheta_soft_thresh_q16 = 29491, ~0.45 rad/s 下衰减 50%, C0 连续)
+        # 对齐 j280_hw_top.v: dtheta_mode0_soft
+        dtheta_thresh_rad = 29491.0 / 65536.0
+        dtheta_offset_rad = 14745.0 / 65536.0
+        abs_dtheta_iir = torch.abs(self.dtheta_iir)
+        dtheta_soft = torch.where(
+            abs_dtheta_iir <= dtheta_thresh_rad,
+            0.5 * self.dtheta_iir,
+            torch.where(
+                self.dtheta_iir > 0.0,
+                self.dtheta_iir - dtheta_offset_rad,
+                self.dtheta_iir + dtheta_offset_rad,
+            ),
+        )
 
         # 2. 转臂编码器采样 + 1040 CPR 量化 (1 pulse = 2*pi/1040 = 0.0060415 rad)
         enc_step_rad = (2.0 * math.pi) / 1040.0
@@ -373,7 +398,12 @@ class FurutaTorchEnv:
         self.applied_target_alpha = new_target_alpha.to(self.device)
         return self._build_obs_from_cached()
 
-    def _derivatives(self, s: torch.Tensor, v_motor: torch.Tensor) -> torch.Tensor:
+    def _derivatives(
+        self,
+        s: torch.Tensor,
+        v_motor: torch.Tensor,
+        disturb_pend_torque: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         """与 simulation/dynamics.py 及 furuta_plant_model.v 完全一致的非线性动力学导数"""
         alpha = s[:, 0]
         dalpha = s[:, 1]
@@ -420,6 +450,7 @@ class FurutaTorchEnv:
             self.m2_nom * self.g * self.l2 * sin_th
             + 0.5 * Jp * sin_2th * (dalpha ** 2)
             - self.b2_nom * dtheta
+            + (disturb_pend_torque if disturb_pend_torque is not None else 0.0)
         )
 
         det = m11 * m22 - m12 * m12
@@ -448,15 +479,11 @@ class FurutaTorchEnv:
         dt = self.dt_phys
         s = self.state
         for _ in range(self.substeps):
-            k1 = self._derivatives(s, v_motor)
-            k2 = self._derivatives(s + 0.5 * dt * k1, v_motor)
-            k3 = self._derivatives(s + 0.5 * dt * k2, v_motor)
-            k4 = self._derivatives(s + dt * k3, v_motor)
+            k1 = self._derivatives(s, v_motor, disturb_pend_torque)
+            k2 = self._derivatives(s + 0.5 * dt * k1, v_motor, disturb_pend_torque)
+            k3 = self._derivatives(s + 0.5 * dt * k2, v_motor, disturb_pend_torque)
+            k4 = self._derivatives(s + dt * k3, v_motor, disturb_pend_torque)
             s = s + (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
-            if disturb_pend_torque is not None:
-                # 外部摆杆扰动力矩直接叠加角速度增量
-                s_dth = s[:, 3] + (disturb_pend_torque / 0.00118) * dt
-                s = torch.stack([s[:, 0], s[:, 1], s[:, 2], s_dth], dim=-1)
 
         self.state = s
         self.u_prev_q88 = sat_signed(u_q88, -2560, 2560)

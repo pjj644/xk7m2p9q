@@ -107,15 +107,15 @@ class MLPControllerQ88(nn.Module):
 
     def __init__(self):
         super().__init__()
-        self.fc1 = FakeQuantLinearQ88(6, 32, non_positive_bias=True)
-        self.fc2 = FakeQuantLinearQ88(32, 32, non_positive_bias=True)
-        self.fc3 = FakeQuantLinearQ88(32, 1, zero_bias=True)
+        self.fc1 = FakeQuantLinearQ88(6, 32, non_positive_bias=False)
+        self.fc2 = FakeQuantLinearQ88(32, 32, non_positive_bias=False)
+        self.fc3 = FakeQuantLinearQ88(32, 1, zero_bias=False)
         self._init_lqr_decompose_seed()
 
     def _init_lqr_decompose_seed(self) -> None:
         """
-        使用正负双通道 ReLU 恒等分解 (z = ReLU(w^T x) - ReLU(-w^T x)) 将前 4 个神经元
-        初始化为实机验证的 LQR 线性控制律，其余 28 个神经元保持 Kaiming 随机初始化用于学习非线性包络。
+        使用正负双通道 ReLU 恒等分解 (z = ReLU(w^T x) - ReLU(-w^T x)) 将前 2 个神经元
+        初始化为实机验证的 LQR 线性控制律，其余 30 个神经元在 fc3 中清零，保证初始状态 100% 纯净继承 LQR 增益。
         """
         with torch.no_grad():
             # 在 float (x_q88 / 256) 空间中，u_q88 / 256 = w_lin @ (x_q88 / 256):
@@ -138,6 +138,7 @@ class MLPControllerQ88(nn.Module):
 
             self.fc3.weight[0, 0] = 1.0
             self.fc3.weight[0, 1] = -1.0
+            self.fc3.weight[0, 2:].zero_()
             self.fc3.bias.zero_()
 
     def forward(self, x_q88: torch.Tensor) -> torch.Tensor:
@@ -212,7 +213,7 @@ def nonlinear_expert_policy_q88(x_q88: torch.Tensor) -> torch.Tensor:
     e_alpha_fine_rad = x_q88[..., 4] / 4259.84
     u_prev_volt = x_q88[..., 5] / 213.333
 
-    # 1. 内环: 线性刚度 + 三次方大倾角捕获刚度
+    # 1. 内环: 线性刚度 + 三次方大倾角捕获刚度 (在 |theta| in [0.5°, 2.3°] 保持全力救杆)
     v_pole = (
         24.0 * theta_rad
         + 2.40 * dtheta_rad_s
@@ -228,21 +229,28 @@ def nonlinear_expert_policy_q88(x_q88: torch.Tensor) -> torch.Tensor:
         + 0.20 * e_alpha_fine_rad
     )
 
+    # 3. 解耦靶心自锁漏斗设计 (内环与外环解耦):
+    # 3a. 外环漏斗: 当进入死区附近 (e_alpha_coarse_rad 阈值 0.02 rad) 且低速时平息转臂牵引
+    arm_lock_funnel = (
+        torch.exp(-((e_alpha_coarse_rad / 0.02) ** 2))
+        * torch.exp(-((dalpha_rad_s / 0.20) ** 2))
+    )
+    v_arm_damped = v_arm * (1.0 - 0.90 * arm_lock_funnel)
+
     # 当摆杆倾角偏大 (> 6°) 时，优先救杆，平滑抑制外环牵引防止破坏平衡
     pole_safe_weight = torch.exp(-16.0 * (theta_rad ** 2))
-    v_total = v_pole + pole_safe_weight * v_arm
+    v_active = v_pole + pole_safe_weight * v_arm_damped
 
-    # 3. 靶心静摩擦沉底漏斗:
-    # 覆盖硬件 ±4.5° 到站窗口与低速停稳区，衰减 95% 且硬限幅 <= 0.10V (8 PWM)
-    in_lock_funnel = (
-        torch.exp(-((e_alpha_coarse_rad / 0.08) ** 2))
-        * torch.exp(-((dalpha_rad_s / 0.22) ** 2))
-        * torch.exp(-((theta_rad / 0.040) ** 2))
-        * torch.exp(-((dtheta_rad_s / 0.30) ** 2))
+    # 3b. 内环沉底静音漏斗:
+    # 仅当摆杆处于 1~1.5 ADC LSB (0.008 rad ≈ 0.45°) 绝对垂直窗口且转臂已停稳时，才沉底静默
+    pole_quiet_funnel = (
+        arm_lock_funnel
+        * torch.exp(-((theta_rad / 0.008) ** 2))
+        * torch.exp(-((dtheta_rad_s / 0.15) ** 2))
     )
-    v_damped = v_total * (1.0 - 0.95 * in_lock_funnel)
+    v_damped = v_active * (1.0 - 0.95 * pole_quiet_funnel)
     v_damped = torch.where(
-        in_lock_funnel > 0.80,
+        pole_quiet_funnel > 0.80,
         torch.clamp(v_damped, -0.10, 0.10),
         v_damped,
     )
@@ -337,10 +345,10 @@ def train_stage1_bc(model: MLPControllerQ88, device: torch.device, epochs: int =
 
         if ep % 200 == 0 or ep == 1:
             mae_pwm = torch.mean(torch.abs(pred_q88 - y_q88)).item() * (1000.0 / 2560.0)
-            print(f"  Epoch {ep:4d}/{epochs} | Loss: {loss.item():.5f} | MAE: {mae_pwm:.2f} PWM | u(0): {u_zero.item():.1f}")
+            print(f"  Epoch {ep:4d}/{epochs} | Loss: {loss.item():.5f} | MAE: {mae_pwm:.2f} PWM | u(0): {u_zero.item():.1f}", flush=True)
 
 
-def train_stage2_bptt(model: MLPControllerQ88, device: torch.device, iterations: int = 200) -> None:
+def train_stage2_bptt(model: MLPControllerQ88, device: torch.device, iterations: int = 100) -> None:
     print("\n=== [Stage 2] 可微物理量化感知时域反向传播 (NMP-Consistent DAgger + QAT-BPTT) ===")
     env = FurutaTorchEnv(
         batch_size=192,
@@ -352,11 +360,14 @@ def train_stage2_bptt(model: MLPControllerQ88, device: torch.device, iterations:
     optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=iterations, eta_min=2e-5)
 
-    horizon = 60  # 60ms 真实闭环轨迹展开窗口 (结合 NMP 虚拟倾角参考消除非最小相位梯度反号)
+    horizon = 100  # 100ms 真实闭环轨迹展开窗口 (结合 NMP 虚拟倾角参考消除非最小相位梯度反号)
 
     for it in range(1, iterations + 1):
         obs = env.reset()
         total_loss = torch.tensor(0.0, device=device)
+
+        # DAgger 权重随迭代步数 Cosine 退火衰减 (从 3.00 降至 0.10)
+        w_dagger = 0.10 + 0.5 * (3.00 - 0.10) * (1.0 + math.cos(math.pi * (it - 1) / max(1, iterations - 1)))
 
         for t in range(horizon):
             x_q88 = obs["x_q88"]
@@ -367,8 +378,8 @@ def train_stage2_bptt(model: MLPControllerQ88, device: torch.device, iterations:
             with torch.no_grad():
                 u_exp = nonlinear_expert_policy_q88(x_q88)
 
-            # 在第 15~30ms 随机对 25% 轨迹注入外部冲击力矩
-            if 15 <= t < 30:
+            # 在第 25~50ms 随机对 25% 轨迹注入外部冲击力矩
+            if 25 <= t < 50:
                 mask = (torch.rand(env.batch_size, device=device) < 0.25).float()
                 disturb = mask * torch.empty(env.batch_size, device=device).uniform_(-0.025, 0.025)
             else:
@@ -394,20 +405,20 @@ def train_stage2_bptt(model: MLPControllerQ88, device: torch.device, iterations:
             v_des = -0.36 * torch.tanh(2.5 * e_alpha)
             loss_vel_env = 3.5 * ((dalpha - v_des) ** 2)
 
-            # 3. 靶心静摩擦自锁静默损失 (对齐硬件 ±4.5° 到站死区与停稳窗口)
+            # 3. 靶心静摩擦自锁静默损失 (仅当 |theta| <= 0.45° 绝对垂直且转臂已停稳时施加惩罚)
             in_lock = (
-                (torch.abs(e_alpha) < 0.078)
-                & (torch.abs(dalpha) < 0.25)
-                & (torch.abs(theta) < 0.040)
-                & (torch.abs(dtheta) < 0.30)
+                (torch.abs(e_alpha) < 0.08)
+                & (torch.abs(dalpha) < 0.20)
+                & (torch.abs(theta) < 0.008)
+                & (torch.abs(dtheta) < 0.15)
             ).float()
             u_norm = u_q88 / 256.0
             du_norm = (u_q88 - u_prev) / 256.0
             loss_lock = in_lock * 2.50 * (u_norm ** 2)
             loss_smooth = 0.05 * (du_norm ** 2)
 
-            # 4. 闭环轨迹 DAgger 量化误差修正损失 (主导项，保证全局李雅普诺夫稳定)
-            loss_dagger = 3.00 * (((u_q88 - u_exp) / 256.0) ** 2)
+            # 4. 闭环轨迹 DAgger 量化误差修正损失 (随训练进程 Cosine 退火衰减)
+            loss_dagger = w_dagger * (((u_q88 - u_exp) / 256.0) ** 2)
 
             step_loss = torch.mean(loss_nmp_pole + loss_vel_env + loss_lock + loss_smooth + loss_dagger)
             total_loss = total_loss + step_loss / float(horizon)
@@ -418,7 +429,7 @@ def train_stage2_bptt(model: MLPControllerQ88, device: torch.device, iterations:
         u_neg = model(-x_sample)
         u_zero = model(torch.zeros((1, 6), device=device))
         grid_reg = (
-            1.50 * torch.mean(((u_pos - y_sample) / 256.0) ** 2)
+            (w_dagger * 0.5) * torch.mean(((u_pos - y_sample) / 256.0) ** 2)
             + 0.50 * torch.mean(((u_pos + u_neg) / 256.0) ** 2)
             + 2.00 * torch.mean((u_zero / 256.0) ** 2)
         )
@@ -431,12 +442,13 @@ def train_stage2_bptt(model: MLPControllerQ88, device: torch.device, iterations:
         optimizer.step()
         scheduler.step()
 
-        if it % 40 == 0 or it == 1:
+        if it % 20 == 0 or it == 1:
             mean_th_deg = torch.mean(torch.abs(env.state[:, 2])).item() * (180.0 / math.pi)
             mean_ea_deg = torch.mean(torch.abs(env.state[:, 0] - env.applied_target_alpha)).item() * (180.0 / math.pi)
             print(
                 f"  Iter {it:4d}/{iterations} | Loss: {loss.item():.4f} | "
-                f"End |theta|: {mean_th_deg:.2f}° | End |e_alpha|: {mean_ea_deg:.2f}° | u(0): {u_zero.item():.1f}"
+                f"End |theta|: {mean_th_deg:.2f}° | End |e_alpha|: {mean_ea_deg:.2f}° | u(0): {u_zero.item():.1f}",
+                flush=True,
             )
 
 
@@ -622,7 +634,7 @@ def main() -> None:
 
     model = MLPControllerQ88().to(device)
     train_stage1_bc(model, device, epochs=800)
-    train_stage2_bptt(model, device, iterations=200)
+    train_stage2_bptt(model, device, iterations=100)
 
     metrics = evaluate_closed_loop_benchmarks(model, device)
 

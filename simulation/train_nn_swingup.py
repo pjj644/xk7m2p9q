@@ -83,7 +83,9 @@ def hybrid_swingup_balance_expert_q88(
     u_prev_q88: torch.Tensor,
 ) -> torch.Tensor:
     """
-    结合能量泵起摆 (swing_up_ctrl.v) 与天顶软捕获平衡的统一连续专家策略
+    结合能量泵起摆 (swing_up_ctrl.v) 与天顶软捕获平衡的统一连续专家策略:
+    - 解决静止下垂态 (theta=pi, dtheta=0) 起摆死锁: 增加起振 kick 初始力矩
+    - 解决捕获区 (12° ~ 22°) 正负相消: 能量达到天顶时及时关断泵能，避免泵能与阻尼刹车直接线性对抗抵消
     """
     # 将角度折算至 [-pi, pi]
     th_wrap = torch.atan2(torch.sin(theta_rad), torch.cos(theta_rad))
@@ -100,12 +102,26 @@ def hybrid_swingup_balance_expert_q88(
     # E_norm = 0.5 * (dtheta / w0)^2 + (cos(theta) - 1), w0 ≈ 8.06 rad/s
     w0 = 8.06
     e_norm = 0.5 * ((dtheta_rad_s / w0) ** 2) + (torch.cos(th_wrap) - 1.0)
-    # 当 e_norm < 0 (能量不足) 时，沿 dtheta * cos(theta) 反方向加速转臂注入机械能
-    phase = torch.tanh(4.0 * dtheta_rad_s * torch.cos(th_wrap))
-    v_pump = -5.5 * torch.tanh(-2.5 * e_norm) * phase - 1.8 * alpha_err_phys - 0.9 * dalpha_phys_s
 
-    # 3. 高斯软捕获门控平滑融合
-    gate_upright = torch.exp(-((th_wrap / 0.30) ** 2))
+    # 机械能门控: 机械能接近或达到天顶 (e_norm >= 0) 时关断能量泵，杜绝过冲与阻尼对抗
+    pump_energy_gate = torch.clamp(-e_norm / 0.10, min=0.0, max=1.0)
+
+    # 动态方向因子
+    phase = torch.tanh(4.0 * dtheta_rad_s * torch.cos(th_wrap))
+    v_pump_raw = -5.5 * pump_energy_gate * phase
+
+    # 静止下垂态 (theta ≈ pi, dtheta ≈ 0) 起摆死锁消除:
+    # 模拟硬件 swing_up_ctrl.v is_dead_center 踢摆脉冲 (+18 rad/s^2 ≈ 3.8V)
+    is_dead_center = torch.exp(-((dtheta_rad_s / 0.25) ** 2)) * torch.exp(-(((torch.abs(th_wrap) - math.pi) / 0.45) ** 2))
+    v_kick = 3.8 * torch.where(torch.sin(th_wrap) < -0.02, -torch.ones_like(th_wrap), torch.ones_like(th_wrap))
+    v_pump_acc = (1.0 - is_dead_center) * v_pump_raw + is_dead_center * v_kick
+
+    # 转臂居中回拉约束
+    v_pump = v_pump_acc - 1.8 * alpha_err_phys - 0.9 * dalpha_phys_s
+
+    # 3. 捕获区平滑融合 (避免正负相消):
+    # 当接近天顶 (|th| < 22° = 0.38 rad) 且角速度已衰减进入可捕获范围时，平滑切入平衡控制律
+    gate_upright = torch.sigmoid((0.38 - torch.abs(th_wrap)) * 12.0) * torch.sigmoid((4.0 - torch.abs(dtheta_rad_s)) * 2.5)
     v_cmd = gate_upright * v_bal + (1.0 - gate_upright) * v_pump
     v_smooth = 0.85 * v_cmd + 0.15 * (u_prev_q88 / 213.333)
     return torch.clamp(v_smooth * (2560.0 / 12.0), -2560.0, 2560.0)

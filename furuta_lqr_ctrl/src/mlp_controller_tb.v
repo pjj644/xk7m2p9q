@@ -230,8 +230,10 @@ module mlp_controller_tb;
             $display("FAIL: Active bank did not switch to Bank 1 upon start!");
             err_cnt = err_cnt + 1;
         end
-        if (u_out !== 16'sd128) begin
-            $display("FAIL: Hot-switched Bank 1 output mismatch: got %0d, expected 128", u_out);
+        // 随着 non_positive_bias=False 恢复全精度拟合能力，x=0 时隐藏层偏置贡献为 +8:
+        // u_out = b3 (128) + W3*h2 (8) = 136
+        if (u_out !== 16'sd136) begin
+            $display("FAIL: Hot-switched Bank 1 output mismatch: got %0d, expected 136", u_out);
             err_cnt = err_cnt + 1;
         end else begin
             $display("PASS: Dual-Bank Ping-Pong Hot-Switch verified! u_out=%0d on Bank 1", u_out);
