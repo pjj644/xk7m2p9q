@@ -118,9 +118,8 @@ class MLPControllerQ88(nn.Module):
         初始化为实机验证的 LQR 线性控制律，其余 30 个神经元在 fc3 中清零，保证初始状态 100% 纯净继承 LQR 增益。
         """
         with torch.no_grad():
-            # 在 float (x_q88 / 256) 空间中，u_q88 / 256 = w_lin @ (x_q88 / 256):
-            # 对齐实机硬件辨识与强阻尼速度包络: [theta, dtheta, e_alpha_coarse, dalpha, e_alpha_fine, u_prev]
-            w_lin = torch.tensor([2.92, 3.50, 0.20, 0.80, 0.02, 0.10], dtype=torch.float32)
+            # 恢复高阻尼、低 ADC 噪声敏感度的种子增益: [theta, dtheta, e_alpha_coarse, dalpha, e_alpha_fine, u_prev]
+            w_lin = torch.tensor([2.50, 2.00, 0.40, 2.20, 0.08, 0.12], dtype=torch.float32)
 
             self.fc1.weight.mul_(0.6)
             self.fc2.weight.mul_(0.6)
@@ -185,14 +184,10 @@ class MLPControllerQ88(nn.Module):
 
 def nonlinear_expert_policy_q88(x_q88: torch.Tensor) -> torch.Tensor:
     """
-    消除双重死区、具备 1 脉冲级靶心锁定精度的 NMP 自洽专家控制器 (Teacher Policy):
-    输入 x_q88: (..., 6)
-      x0: theta_q16 >>> 5        (1 rad = 2048 LSB, 内部已含硬件 ±0.450° 软死区)
-      x1: dtheta_q16 >>> 8       (1 rad/s = 256 LSB)
-      x2: alpha_err_coarse       (1 phys_rad ≈ 1065 LSB, clamped at ±30° = ±558 LSB)
-      x3: dalpha                 (1 phys_rad/s ≈ 266 LSB)
-      x4: alpha_err_fine         (1 phys_rad ≈ 4260 LSB, clamped at ±1024 LSB)
-      x5: u_prev_q88             ([-2560, +2560], 1V = 213.33 LSB)
+    高阻尼零超调 + 1脉冲级靶心静摩擦自锁专家控制器:
+    - k_dtheta = 2.40: 保证 1-LSB ADC 跳变不击穿 30 PWM 摩擦前馈阈值
+    - k_dalpha = 2.85: 提供充足的进站电磁制动阻尼，消除 45°/120° 阶跃超调
+    - 双尺度平滑过渡 + 靶心静音漏斗: 进站误差收敛至 < 0.5° 内自动沉入 [-14, +14] PWM 自锁窗
     """
     theta_dz_rad = x_q88[..., 0] / 2048.0
     dtheta_rad_s = x_q88[..., 1] / 256.0
@@ -205,28 +200,32 @@ def nonlinear_expert_policy_q88(x_q88: torch.Tensor) -> torch.Tensor:
     near_weight = torch.exp(-((e_alpha_coarse_rad / 0.18) ** 2))
     e_alpha_rad = near_weight * e_alpha_fine_rad + (1.0 - near_weight) * e_alpha_coarse_rad
 
-    # 1. 内环救杆力矩: 一旦越过 0.45° 硬件软死区，全程保持 100% 线性 + 三次方刚度救杆 (高阻尼，消除低频晃荡)
-    v_pole = 28.0 * theta_dz_rad + 3.80 * dtheta_rad_s + 60.0 * (theta_dz_rad ** 3)
+    # 1. 内环救杆力矩 (k_dtheta=2.40 抑制 10-bit ADC 微分散粒噪声)
+    v_pole = 24.5 * theta_dz_rad + 2.40 * dtheta_rad_s + 50.0 * (theta_dz_rad ** 3)
 
-    # 2. 外环期望速度包络与阻尼制动: 远场 0.36 rad/s 巡航，进站平滑降速
-    v_des = -0.36 * torch.tanh(2.5 * e_alpha_rad)
-    v_arm = 1.00 * (dalpha_rad_s - v_des) + 0.25 * torch.tanh(2.5 * e_alpha_coarse_rad) + 0.15 * e_alpha_fine_rad
+    # 2. 外环期望速度包络与强阻尼刹车 (k_dalpha=2.85 彻底消除阶跃超调)
+    v_des = -0.36 * torch.tanh(2.4 * e_alpha_rad)
+    v_arm = (
+        2.85 * (dalpha_rad_s - v_des)
+        + 0.35 * torch.tanh(2.4 * e_alpha_coarse_rad)
+        + 0.25 * torch.tanh(8.0 * e_alpha_fine_rad)
+    )
 
-    # 3. 靶心静摩擦自锁漏斗: 仅在 ±1.5 个编码器脉冲 (±0.5° ≈ 0.009 rad) 内收缩外环牵引
-    arm_lock_funnel = torch.exp(-((e_alpha_fine_rad / 0.009) ** 2)) * torch.exp(
-        -((dalpha_rad_s / 0.12) ** 2)
+    # 3. 靶心静摩擦自锁漏斗: 在 ±2 个脉冲 (±0.7° ≈ 0.012 rad) 且低速时平息外环牵引
+    arm_lock_funnel = torch.exp(-((e_alpha_fine_rad / 0.012) ** 2)) * torch.exp(
+        -((dalpha_rad_s / 0.15) ** 2)
     )
     pole_safe_gate = torch.exp(-16.0 * (theta_dz_rad ** 2))
-    v_active = v_pole + pole_safe_gate * v_arm * (1.0 - 0.90 * arm_lock_funnel)
+    v_active = v_pole + pole_safe_gate * v_arm * (1.0 - 0.92 * arm_lock_funnel)
 
-    # 4. 仅当摆杆处于硬件死区内 (|theta_dz_rad| < 0.005) 且转臂停稳时沉入 [-14, +14] PWM 静摩擦自锁窗
+    # 4. 仅当摆杆处于硬件 0.45° 死区内 (theta_dz_rad == 0) 且转臂已停稳时，沉入 [-14, +14] PWM 静音窗
     quiet_lock = (
         arm_lock_funnel
-        * torch.exp(-((theta_dz_rad / 0.005) ** 2))
-        * torch.exp(-((dtheta_rad_s / 0.12) ** 2))
+        * torch.exp(-((theta_dz_rad / 0.002) ** 2))
+        * torch.exp(-((dtheta_rad_s / 0.15) ** 2))
     )
     v_damped = v_active * (1.0 - 0.92 * quiet_lock)
-    v_damped = torch.where(quiet_lock > 0.70, torch.clamp(v_damped, -0.12, 0.12), v_damped)
+    v_damped = torch.where(quiet_lock > 0.75, torch.clamp(v_damped, -0.10, 0.10), v_damped)
 
     # 5. 一阶平滑记忆滤波
     v_smooth = 0.85 * v_damped + 0.15 * u_prev_volt
@@ -324,7 +323,7 @@ def train_stage1_bc(model: MLPControllerQ88, device: torch.device, epochs: int =
 
 
 def train_stage2_bptt(model: MLPControllerQ88, device: torch.device, iterations: int = 100) -> None:
-    print("\n=== [Stage 2] 可微物理量化感知时域反向传播 (NMP-Consistent DAgger + QAT-BPTT) ===")
+    print("\n=== [Stage 2] 可微物理量化感知时域反向传播 (Flat-Output NMP-Consistent QAT-BPTT) ===")
     env = FurutaTorchEnv(
         batch_size=192,
         device=str(device),
@@ -332,28 +331,27 @@ def train_stage2_bptt(model: MLPControllerQ88, device: torch.device, iterations:
         quantize_sensors=True,
         use_hw_fric_comp=True,
     )
-    optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4, weight_decay=1e-4)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=2.5e-4, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=iterations, eta_min=2e-5)
 
-    horizon = 100  # 100ms 真实闭环轨迹展开窗口 (结合 NMP 虚拟倾角参考消除非最小相位梯度反号)
+    horizon = 100
+    lam_cop = 0.6871  # 摆杆打击中心平坦坐标系数 Jp / (m2 * L1 * l2)
 
     for it in range(1, iterations + 1):
         obs = env.reset()
         total_loss = torch.tensor(0.0, device=device)
 
-        # DAgger 权重随迭代步数 Cosine 退火衰减 (从 3.00 降至 0.10)
-        w_dagger = 0.10 + 0.5 * (3.00 - 0.10) * (1.0 + math.cos(math.pi * (it - 1) / max(1, iterations - 1)))
+        # DAgger 权重随迭代步数平滑退火 (保留合理下界以锚定全局未访问区域)
+        w_dagger = 0.25 + 0.5 * (2.50 - 0.25) * (1.0 + math.cos(math.pi * (it - 1) / max(1, iterations - 1)))
 
         for t in range(horizon):
             x_q88 = obs["x_q88"]
             u_q88 = model(x_q88)
             u_prev = env.u_prev_q88
 
-            # 在闭环真实访问状态上计算专家控制参考 (DAgger 在线轨迹蒸馏)
             with torch.no_grad():
                 u_exp = nonlinear_expert_policy_q88(x_q88)
 
-            # 在第 25~50ms 随机对 25% 轨迹注入外部冲击力矩
             if 25 <= t < 50:
                 mask = (torch.rand(env.batch_size, device=device) < 0.25).float()
                 disturb = mask * torch.empty(env.batch_size, device=device).uniform_(-0.025, 0.025)
@@ -368,41 +366,43 @@ def train_stage2_bptt(model: MLPControllerQ88, device: torch.device, iterations:
             dtheta = env.state[:, 3]
             e_alpha = alpha - env.applied_target_alpha
 
-            # 期望进场速度包络: 远场 0.36 rad/s 匀速巡航，近场按双曲正切平滑减速至 0
-            v_des = -0.36 * torch.tanh(2.5 * e_alpha)
+            # 1. 构造最小相位平坦坐标 (Center-of-Percussion): dz2/du === 0，彻底消除非最小相位反号梯度!
+            z1_flat = e_alpha + lam_cop * theta
+            z2_flat = dalpha + lam_cop * dtheta
+            v_des_flat = -0.36 * torch.tanh(2.4 * z1_flat)
 
-            # NMP 级联平衡倾角参考: 转臂加减速需求完全通过摆杆期望微倾角 theta_ref 表达
-            # 当 e_alpha > 0 时，v_des < 0，摆杆必须微倾至 theta_ref < 0 以借助重力牵引转臂回拉；
-            # 当 dalpha > 0 (转臂前冲过快) 时，进一步加大负向倾角进行制动反刹。
-            theta_ref = torch.clamp(0.040 * torch.tanh(1.8 * v_des - 1.2 * dalpha), -0.060, 0.060)
+            # 关键: 对虚拟平衡倾角参考 theta_ref 做 .detach()，彻底阻断通过 dalpha 泄露的 66 倍反相寄生梯度!
+            with torch.no_grad():
+                theta_ref = torch.clamp(
+                    -0.045 * torch.tanh(2.2 * (z2_flat - v_des_flat) + 0.8 * torch.tanh(2.4 * z1_flat)),
+                    -0.055,
+                    0.055,
+                )
 
-            # 消除对 (dalpha - v_des)^2 的直接惩罚，避免在 BPTT 前几十毫秒产生与倒立摆非最小相位反向借力相违背的直接梯度对抗
             loss_manifold = (
-                28.0 * ((theta - theta_ref) ** 2)
-                + 3.0 * (dtheta ** 2)
-                + 0.5 * torch.log1p((e_alpha / 0.015) ** 2)  # 靶心精细对数吸附项 (1脉冲级定位)
+                25.0 * ((theta - theta_ref) ** 2)
+                + 2.2 * (dtheta ** 2)
+                + 2.5 * ((z2_flat - v_des_flat) ** 2)
                 + 180.0 * (F.relu(torch.abs(theta) - 0.20) ** 2)
             )
 
-            # 靶心静摩擦自锁惩罚: 当 |e_alpha| < 0.7° (0.012 rad), |dalpha| < 0.10, |theta| < 0.45° (0.008 rad) 时压制输出至 ±14 PWM 内
+            # 2. 靶心静摩擦自锁惩罚 (当进入 ±0.7° 且速度停稳时压制 PWM 至 ±14 内)
             in_lock = (
                 torch.exp(-((e_alpha / 0.012) ** 2))
-                * torch.exp(-((dalpha / 0.10) ** 2))
+                * torch.exp(-((dalpha / 0.12) ** 2))
                 * torch.exp(-((theta / 0.008) ** 2))
-                * torch.exp(-((dtheta / 0.12) ** 2))
-            )
+                * torch.exp(-((dtheta / 0.15) ** 2))
+            ).detach()
             u_norm = u_q88 / 256.0
             du_norm = (u_q88 - u_prev) / 256.0
             loss_lock = in_lock * 3.0 * (u_norm ** 2)
-            loss_smooth = 0.06 * (du_norm ** 2)
+            loss_smooth = 0.08 * (du_norm ** 2)
 
-            # 闭环轨迹 DAgger 量化误差修正损失 (随训练进程 Cosine 退火衰减)
             loss_dagger = w_dagger * (((u_q88 - u_exp) / 256.0) ** 2)
 
             step_loss = torch.mean(loss_manifold + loss_lock + loss_smooth + loss_dagger)
             total_loss = total_loss + step_loss / float(horizon)
 
-        # 强制零点与奇函数反对称性约束 + 专家全局网格锚定
         x_sample, y_sample = sample_expert_dataset(1024, device)
         u_pos = model(x_sample)
         u_neg = model(-x_sample)

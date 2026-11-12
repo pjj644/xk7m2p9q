@@ -458,17 +458,28 @@ class FurutaTorchEnv:
             + self.m2_nom * self.L1 * self.l2 * sin_th * (dtheta ** 2)
         )
 
-        # Karnopp 可微静摩擦自锁 (Stiction) + 库仑动摩擦模型 (STE):
-        # 计算转臂净驱动力矩 (扣除摆杆惯性反作用力矩 (m12 / m22) * f2)
-        net_arm_drive = f1_no_fric - (m12 / m22) * f2
-        is_stiction = (torch.abs(dalpha) < 0.008) & (torch.abs(net_arm_drive) <= self.tau_c)
-        tau_coulomb_dynamic = self.tau_c * torch.tanh(80.0 * dalpha)
-        tau_coulomb_stiction = torch.clamp(net_arm_drive, -self.tau_c, self.tau_c)
-        tau_coulomb = torch.where(is_stiction, tau_coulomb_stiction, tau_coulomb_dynamic)
+        # 计算消除干摩擦时使 ddalpha = -dalpha / dt_phys (即单步刹停至 0) 所需的静摩擦锁定力矩:
+        det = m11 * m22 - m12 * m12
+        f1_stick_req = (
+            f1_no_fric - (m12 / m22) * f2 + (det / m22) * (dalpha / self.dt_phys)
+        )
+        is_stiction = (torch.abs(dalpha) < 0.005) & (
+            torch.abs(f1_stick_req) <= self.tau_c
+        )
 
+        tau_coulomb_dynamic = self.tau_c * torch.tanh(80.0 * dalpha)
+        tau_coulomb_stiction = torch.clamp(
+            f1_stick_req, -self.tau_c, self.tau_c
+        )
+        # 关键: 前向传播在静摩擦区内精确刹停转臂 (dalpha -> 0)，反向传播使用动态摩擦梯度防止 tau_motor 被代数抵消!
+        tau_coulomb_fwd = torch.where(
+            is_stiction, tau_coulomb_stiction, tau_coulomb_dynamic
+        )
+        tau_coulomb = (
+            tau_coulomb_dynamic + (tau_coulomb_fwd - tau_coulomb_dynamic).detach()
+        )
         f1 = f1_no_fric - tau_coulomb
 
-        det = m11 * m22 - m12 * m12
         ddalpha = (m22 * f1 - m12 * f2) / det
         ddtheta = (-m12 * f1 + m11 * f2) / det
 

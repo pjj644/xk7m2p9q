@@ -143,10 +143,22 @@ def train_fullcircle_swingup(epochs: int = 600) -> FullCircleMLPControllerQ88:
         th_bal = torch.empty(n_half, device=device).uniform_(-0.45, 0.45)
         th = torch.cat([th_swing, th_bal])
 
-        dth = torch.empty(2 * n_half, device=device).uniform_(-10.0, 10.0)
+        dth_swing = torch.empty(n_half, device=device).uniform_(-10.0, 10.0)
+        dth_bal = torch.empty(n_half, device=device).uniform_(-2.5, 2.5)
+        dth = torch.cat([dth_swing, dth_bal])
+
         ea = torch.empty(2 * n_half, device=device).uniform_(-1.5, 1.5)
         da = torch.empty(2 * n_half, device=device).uniform_(-3.5, 3.5)
-        up = torch.empty(2 * n_half, device=device).uniform_(-2560.0, 2560.0)
+
+        # 两步自回归采样生成 up (先以 up=0 计算专家输出 u_base，再叠加 uniform_(-150, 150))
+        u_base = hybrid_swingup_balance_expert_q88(
+            th, dth, ea, da, torch.zeros(2 * n_half, device=device)
+        )
+        up = torch.clamp(
+            u_base + torch.empty_like(u_base).uniform_(-150.0, 150.0),
+            -2560.0,
+            2560.0,
+        )
 
         x_q88 = build_fullcircle_inputs_q88(th, dth, ea, da, up)
         y_q88 = hybrid_swingup_balance_expert_q88(th, dth, ea, da, up)
