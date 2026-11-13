@@ -1,10 +1,10 @@
 @echo off
 chcp 65001 >nul
 cd /d "%~dp0"
-title J280 Furuta Neural Studio (2Mbps Binary Telemetry)
+title J280 Furuta Neural Studio (3Mbps Binary Telemetry)
 
 echo ============================================================
-echo   J280 Furuta Neural Studio - High-Speed 2Mbps Binary UI
+echo   J280 Furuta Neural Studio - High-Speed 3Mbps Binary UI
 echo ============================================================
 echo.
 

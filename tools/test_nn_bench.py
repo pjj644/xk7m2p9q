@@ -3,7 +3,7 @@
 J280 旋转倒立摆 神经网络 (NN) 硬件在线基准评测脚本 (40B 二进制遥测版)
 ==================================================================
 流程:
-  1. 打开 COM8 @ 2000000 bps，使用 40-byte 二进制协议检测初始状态与 ADC 零位
+  1. 打开 COM8 @ 3000000 bps，使用 40-byte 二进制协议检测初始状态与 ADC 零位
   2. 发送 '1' 启动电机使能 (开始自动起摆或接入平衡)
   3. 连续采集高帧率状态数据 (最高 1000Hz):
      - 摆杆倾角 TH (deg), 转臂角度 AL (deg), 目标角 TGT (deg)
@@ -32,7 +32,7 @@ except ImportError:
     )
 
 DEFAULT_PORT = "COM8"
-DEFAULT_BAUD = 2_000_000
+DEFAULT_BAUD = 3_000_000
 DEFAULT_DURATION_SEC = 12.0
 
 FSM_DISPLAY = {
@@ -231,7 +231,7 @@ def run_benchmark(
 def main() -> None:
     parser = argparse.ArgumentParser(description="J280 NN Hardware Benchmark (Binary 40B)")
     parser.add_argument("--port", default=DEFAULT_PORT, help="Serial COM port (default COM8)")
-    parser.add_argument("--baud", type=int, default=DEFAULT_BAUD, help="Serial baud rate (default 2000000)")
+    parser.add_argument("--baud", type=int, default=DEFAULT_BAUD, help="Serial baud rate (default 3000000)")
     parser.add_argument("--duration", type=float, default=DEFAULT_DURATION_SEC, help="Benchmark seconds")
     parser.add_argument("--target", type=float, default=None, help="Optional initial target arm angle (deg)")
     args = parser.parse_args()

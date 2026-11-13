@@ -384,7 +384,8 @@
         <select id="portSelect" title="Serial COM Port"></select>
         <button id="btnRefreshPorts" title="Refresh COM Ports">&#8635;</button>
         <select id="baudSelect" title="UART Baud Rate">
-          <option value="2000000" selected>2,000,000 bps</option>
+          <option value="3000000" selected>3,000,000 bps (Max)</option>
+          <option value="2000000">2,000,000 bps</option>
           <option value="1000000">1,000,000 bps</option>
           <option value="921600">921,600 bps</option>
           <option value="460800">460,800 bps</option>
@@ -1088,7 +1089,7 @@
         } else {
           const res = await apiPost("/api/connect", {
             port: el.portSelect.value || "COM8",
-            baud: Number(el.baudSelect.value || 2000000),
+            baud: Number(el.baudSelect.value || 3000000),
           });
           if (!res.ok) {
             alert("Connect failed: " + (res.error || "Unknown error"));

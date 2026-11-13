@@ -19,8 +19,8 @@ module j280_hw_top_tb;
     localparam integer CLK_FREQ_HZ   = 50_000_000;
     localparam integer TIMER_1MS_SIM = 5_000;      // 仿真加速: 100us 代表 1 个控制节拍
     localparam integer DEB_SIM       = 100;        // 仿真加速: 按键消抖 2us
-    localparam integer UART_BAUD_SIM = 2_000_000;  // 2Mbps: 500ns/bit (25 个 50MHz 时钟周期)
-    localparam integer BIT_NS        = 500;
+    localparam integer UART_BAUD_SIM = 3_000_000;  // 3Mbps: (50M/3M 舍入 17 周期 = 340ns/bit)
+    localparam integer BIT_NS        = 340;
 
     reg         clk_50m;
     reg         rst_n;

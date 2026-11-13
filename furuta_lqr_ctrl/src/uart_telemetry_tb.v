@@ -4,7 +4,7 @@
 // =============================================================================
 // 模块名称: uart_telemetry_tb
 // 功能描述: 全覆盖验证 uart_telemetry + uart_cmd_rx + uart_weight_loader
-//           测试波特率: 1_000_000, 2_000_000, 2_500_000 bps (50MHz 主时钟)
+//           测试波特率: 1_000_000, 2_000_000, 3_000_000 bps (50MHz 主时钟)
 //           验证内容:
 //             1. 40 字节二进制遥测帧格式、大端字节序、状态位拼接、滚动 seq 与 CRC16/CCITT-FALSE
 //             2. 发包中途改变输入信号 -> 原子快照锁定无撕裂 (Zero Tearing)
@@ -575,7 +575,7 @@ module uart_telemetry_tb;
     uart_lane_test #(.UART_BAUD(2_000_000), .REFRESH_RATE_HZ(1000)) u_lane_2m (
         .clk(clk), .start_test(start_lanes), .done(done_2m), .passed(pass_2m)
     );
-    uart_lane_test #(.UART_BAUD(2_500_000), .REFRESH_RATE_HZ(1000)) u_lane_2m5 (
+    uart_lane_test #(.UART_BAUD(3_000_000), .REFRESH_RATE_HZ(1000)) u_lane_2m5 (
         .clk(clk), .start_test(start_lanes), .done(done_2m5), .passed(pass_2m5)
     );
 
@@ -641,7 +641,7 @@ module uart_telemetry_tb;
 
     initial begin
         $display("================================================================");
-        $display("  High-Speed Binary UART (1M / 2M / 2.5M bps) Verification");
+        $display("  High-Speed Binary UART (1M / 2M / 3M bps) Verification");
         $display("================================================================");
         start_lanes = 1'b0;
         slow_rst_n  = 1'b0;
@@ -680,7 +680,7 @@ module uart_telemetry_tb;
 
         $display("================================================================");
         if (pass_1m && pass_2m && pass_2m5 && slow_err == 0) begin
-            $display("  ALL PASS: 1M / 2M / 2.5M bps + Non-Tearing Stress Verified!");
+            $display("  ALL PASS: 1M / 2M / 3M bps + Non-Tearing Stress Verified!");
         end else begin
             $display("  FAIL: pass_1m=%0b pass_2m=%0b pass_2m5=%0b slow_err=%0d",
                      pass_1m, pass_2m, pass_2m5, slow_err);

@@ -18,7 +18,7 @@ module j280_hw_top #(
     parameter signed [31:0] ARM_SOFT_LIMIT_Q16    = 32'sd1647096,       // 转臂软限位阈值 (±4 圈)
     parameter integer       ADC_WIDTH             = 10,                 // ADC 输入位宽 (硬件 10 位; TB 可配 12 位)
     parameter integer       DEFAULT_NN_EN         = 1,                  // 上电默认启用 NN (1: NN 主控, 0: 对比 LQR)
-    parameter integer       UART_BAUD             = 2_000_000,          // 串口波特率 (默认 2Mbps)
+    parameter integer       UART_BAUD             = 3_000_000,          // 串口波特率 (实测 CH340 物理极限无误码 3Mbps)
     parameter integer       TELEM_RATE_HZ         = 1000                // 遥测流帧率 (Hz)
 )(
     // 系统时钟与复位

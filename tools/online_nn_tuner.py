@@ -1,7 +1,7 @@
 """Online Real-Time Neural Network Tuner and Hot-Updater for Furuta Pendulum.
 
 Allows non-stop live running on hardware while:
-1. Streaming 1000Hz compact 40-byte binary telemetry (0x5A 0xA5 + CRC16) @ 2Mbps.
+1. Streaming 1000Hz compact 40-byte binary telemetry (0x5A 0xA5 + CRC16) @ 3Mbps.
 2. Measuring physical steady-state metrics (arm drift, residual oscillation, static lock %).
 3. Hot-updating weights to the inactive Ping-Pong bank over serial with ACK verification.
 4. Atomically switching active bank with zero control glitch.
@@ -103,7 +103,7 @@ def load_hex_weights(hex_dir: str = "furuta_lqr_ctrl/src") -> dict[str, list[int
 
 
 class HardwareTelemetryBridge:
-    def __init__(self, port: str = "COM8", baudrate: int = 2000000):
+    def __init__(self, port: str = "COM8", baudrate: int = 3000000):
         self.port = port
         self.baudrate = int(baudrate)
         self.ser = None
@@ -416,7 +416,7 @@ class HardwareTelemetryBridge:
 
 def run_online_tuner(
     port: str = "COM8",
-    baudrate: int = 2000000,
+    baudrate: int = 3000000,
     auto_lock: bool = True,
     sync_weights: bool = False,
     hex_dir: str = "furuta_lqr_ctrl/src",
@@ -523,7 +523,7 @@ def run_online_tuner(
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description="Furuta Pendulum Online NN Tuner")
     parser.add_argument('--port', type=str, default='COM8', help='Serial COM port')
-    parser.add_argument('--baud', type=int, default=2000000, help='Serial baud rate (default 2000000)')
+    parser.add_argument('--baud', type=int, default=3000000, help='Serial baud rate (default 3000000)')
     parser.add_argument('--hex-dir', type=str, default='furuta_lqr_ctrl/src', help='Directory containing fc*.hex')
     parser.add_argument('--sync-weights', action='store_true', help='Upload full hex weights before tuning')
     parser.add_argument('--no-auto-lock', action='store_true', help='Disable automatic bias trim')

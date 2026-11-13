@@ -3,7 +3,7 @@
 J280 旋转倒立摆 神经网络 (NN) 实机控制与高速二进制遥测终端
 ============================================================
 功能:
-  1. 连接串口 (默认 COM8 @ 2000000 bps)，解析 40-byte 二进制遥测帧
+  1. 连接串口 (默认 COM8 @ 3000000 bps)，解析 40-byte 二进制遥测帧
   2. 实时打印 FSM 状态、摆杆倾角 TH、转臂角度 AL、目标 TGT、PWM 与静摩擦自锁状态
   3. 支持终端交互指令:
      - 1       : 启动电机使能
@@ -33,13 +33,13 @@ except ImportError:
     )
 
 DEFAULT_PORT = "COM8"
-DEFAULT_BAUD = 2_000_000
+DEFAULT_BAUD = 3_000_000
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="J280 NN Real-Time Telemetry Console (Binary 40B)")
     parser.add_argument("--port", default=DEFAULT_PORT, help="Serial COM port (default COM8)")
-    parser.add_argument("--baud", type=int, default=DEFAULT_BAUD, help="Serial baud rate (default 2000000)")
+    parser.add_argument("--baud", type=int, default=DEFAULT_BAUD, help="Serial baud rate (default 3000000)")
     args = parser.parse_args()
 
     print("=" * 74)

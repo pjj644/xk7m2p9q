@@ -219,7 +219,7 @@ class TestGuiServerAndMinimalUi(unittest.TestCase):
                     re.search(pat, text, flags=re.IGNORECASE),
                     msg=f"Forbidden pattern {pat!r} found in {label}",
                 )
-        self.assertIn('option value="2000000" selected', html)
+        self.assertIn('option value="3000000" selected', html)
 
     def test_http_sse_batched_1000hz_stream_and_commands(self) -> None:
         created_ports: list[MockSerialPort] = []
@@ -244,7 +244,7 @@ class TestGuiServerAndMinimalUi(unittest.TestCase):
             # 2. POST /api/connect
             req = urllib.request.Request(
                 f"{url}api/connect",
-                data=json.dumps({"port": "COM8", "baud": 2000000}).encode("utf-8"),
+                data=json.dumps({"port": "COM8", "baud": 3000000}).encode("utf-8"),
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
@@ -252,7 +252,7 @@ class TestGuiServerAndMinimalUi(unittest.TestCase):
                 res = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(res["ok"])
                 self.assertTrue(res["status"]["connected"])
-                self.assertEqual(res["status"]["baud"], 2000000)
+                self.assertEqual(res["status"]["baud"], 3000000)
 
             sp = created_ports[0]
 
@@ -359,9 +359,9 @@ class TestGuiServerAndMinimalUi(unittest.TestCase):
 class TestOnlineTunerAndBaudSweep(unittest.TestCase):
     def test_online_tuner_binary_ingest_and_ack(self) -> None:
         bridge = online_nn_tuner.HardwareTelemetryBridge(port="COM8")
-        self.assertEqual(bridge.baudrate, 2_000_000)
+        self.assertEqual(bridge.baudrate, 3_000_000)
 
-        sp = MockSerialPort("COM8", 2_000_000)
+        sp = MockSerialPort("COM8", 3_000_000)
         bridge.ser = sp
         rx_cnt = 255
 

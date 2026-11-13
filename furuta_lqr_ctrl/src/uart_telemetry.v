@@ -1,6 +1,6 @@
 // =============================================================================
 // 模块名称: uart_telemetry
-// 功能描述: 高速定长 40 字节纯二进制串口遥测发送器 (默认 2,000,000 bps, 1000Hz)
+// 功能描述: 高速定长 40 字节纯二进制串口遥测发送器 (默认 3,000,000 bps, 1000Hz)
 // 帧格式 (40 字节 Big-Endian, CRC16/CCITT-FALSE over bytes [2..37]):
 //   [0]      0x5A (Sync 1)
 //   [1]      0xA5 (Sync 2)
@@ -26,7 +26,7 @@
 
 module uart_telemetry #(
     parameter integer CLK_FREQ_HZ     = 50_000_000,
-    parameter integer UART_BAUD       = 2_000_000,
+    parameter integer UART_BAUD       = 3_000_000,
     parameter integer REFRESH_RATE_HZ = 1000
 )(
     input  wire                   clk,

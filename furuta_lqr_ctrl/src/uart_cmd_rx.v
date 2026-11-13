@@ -1,6 +1,6 @@
 // =============================================================================
 // 模块名称: uart_cmd_rx
-// 功能描述: 高速调试串口指令与目标控制接收器 (默认 2,000,000 bps, 8-N-1)
+// 功能描述: 高速调试串口指令与目标控制接收器 (默认 3,000,000 bps, 8-N-1)
 //           支持:
 //           1. 单字符即时控制 ('S'/'1': 启动, 'E'/'X'/'Q'/'0': 急停, 'Z': 归零,
 //              'C': 标定, 'R': 复位, 'N': NN/LQR切换, 'V'/'P'/'?': 即时遥测,
@@ -17,7 +17,7 @@
 
 module uart_cmd_rx #(
     parameter integer CLK_FREQ_HZ     = 50_000_000,
-    parameter integer UART_BAUD       = 2_000_000,
+    parameter integer UART_BAUD       = 3_000_000,
     parameter [11:0]  DEF_ZERO_OFFSET = 12'd3196
 )(
     input  wire                   clk,

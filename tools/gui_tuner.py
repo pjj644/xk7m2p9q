@@ -2,7 +2,7 @@
 """
 J280 Furuta Pendulum Neural Control Minimal GUI Backend
 =======================================================
-High-speed (up to 1000Hz @ 2Mbps) 40-byte binary UART bridge + HTTP/SSE studio server.
+High-speed (up to 1000Hz @ 3Mbps) 40-byte binary UART bridge + HTTP/SSE studio server.
 Provides batched SSE streaming (~50Hz batches) so browser canvas rendering stays at
 60fps without UI freeze, plus target angle control, basic hardware commands, and CSV export.
 """
@@ -56,8 +56,8 @@ HERE = Path(__file__).resolve().parent
 HTML_PATH = HERE / "gui_tuner.html"
 
 DEFAULT_COM_PORT = "COM8"
-DEFAULT_BAUD = 2_000_000
-ALLOWED_BAUDS = [2_000_000, 1_000_000, 921_600, 460_800, 115_200, 2_500_000, 3_000_000, 1_500_000]
+DEFAULT_BAUD = 3_000_000
+ALLOWED_BAUDS = [3_000_000, 2_500_000, 2_000_000, 1_500_000, 1_000_000, 921_600, 460_800, 115_200]
 
 CMD_BYTE_MAP = {
     "start": b"1",
@@ -626,7 +626,7 @@ def create_server(
 def main() -> int:
     parser = argparse.ArgumentParser(description="J280 Furuta NN Minimal GUI Studio")
     parser.add_argument("--port", default=DEFAULT_COM_PORT, help="Default COM port (COM8)")
-    parser.add_argument("--baud", type=int, default=DEFAULT_BAUD, help="Default baud (2000000)")
+    parser.add_argument("--baud", type=int, default=DEFAULT_BAUD, help="Default baud (3000000)")
     parser.add_argument("--http-port", type=int, default=8765, help="Local HTTP port")
     parser.add_argument("--auto-connect", action="store_true", help="Connect to --port on launch")
     parser.add_argument("--demo", action="store_true", help="Run synthetic 200Hz demo stream")
