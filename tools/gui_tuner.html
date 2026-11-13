@@ -1,3415 +1,1176 @@
-<!DOCTYPE html>
-<html lang="zh-CN">
+<!doctype html>
+<html lang="en">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<link rel="icon" href="data:,">
-<title>J280 姿态控制工作台 · Waveform & Tuning Studio</title>
-<style>
-  :root {
-    --bg-app: #0b0f17;
-    --bg-activity: #0f1420;
-    --bg-sidebar: #131926;
-    --bg-stage: #0b0f17;
-    --bg-surface: #171f30;
-    --bg-surface-hover: #1e293f;
-    --bg-input: #0d121d;
-    --border-subtle: rgba(148, 163, 184, 0.12);
-    --border-focus: #38bdf8;
-    --text-primary: #f1f5f9;
-    --text-secondary: #94a3b8;
-    --text-muted: #64748b;
-    --accent-blue: #38bdf8;
-    --accent-indigo: #6366f1;
-    --accent-emerald: #10b981;
-    --accent-amber: #f59e0b;
-    --accent-rose: #f43f5e;
-    --accent-violet: #a855f7;
-    --accent-orange: #fb923c;
-  }
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>J280 Furuta Neural Studio</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --panel: #131926;
+      --panel-2: #171f30;
+      --border: #253047;
+      --text: #e2e8f0;
+      --muted: #8b9bb4;
+      --cyan: #38bdf8;
+      --amber: #fbbf24;
+      --emerald: #10b981;
+      --rose: #f43f5e;
+      --mono: "JetBrains Mono", "Cascadia Mono", Consolas, monospace;
+      --sans: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+    }
 
-  * {
-    box-sizing: border-box;
-    margin: 0;
-    padding: 0;
-    font-family: "Inter", "Segoe UI", "Microsoft YaHei", -apple-system, sans-serif;
-  }
+    * { box-sizing: border-box; }
 
-  body {
-    background: var(--bg-app);
-    color: var(--text-primary);
-    width: 100vw;
-    height: 100vh;
-    overflow: hidden;
-    display: flex;
-    flex-direction: column;
-    user-select: none;
-    -webkit-font-smoothing: antialiased;
-  }
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 13px;
+      overflow-x: hidden;
+    }
 
-  /* 通用表单与按钮 */
-  select, input[type="number"], input[type="text"] {
-    background: var(--bg-input);
-    border: 1px solid var(--border-subtle);
-    color: var(--text-primary);
-    padding: 5px 9px;
-    border-radius: 6px;
-    font-size: 12px;
-    outline: none;
-    transition: border-color 0.15s;
-  }
-  select:hover, input:hover {
-    border-color: rgba(148, 163, 184, 0.3);
-  }
-  select:focus, input:focus {
-    border-color: var(--border-focus);
-  }
+    .app {
+      display: flex;
+      flex-direction: column;
+      min-height: 100vh;
+      gap: 10px;
+      padding: 10px 14px 14px;
+    }
 
-  .btn {
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
-    color: var(--text-primary);
-    padding: 6px 11px;
-    border-radius: 6px;
-    font-size: 12px;
-    font-weight: 600;
-    cursor: pointer;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 5px;
-    transition: all 0.15s ease;
-    white-space: nowrap;
-  }
-  .btn:hover {
-    background: var(--bg-surface-hover);
-    border-color: rgba(148, 163, 184, 0.3);
-  }
-  .btn:active {
-    transform: translateY(1px);
-  }
-  .btn-sm {
-    padding: 4px 8px;
-    font-size: 11px;
-    border-radius: 5px;
-  }
-  .btn-primary {
-    background: #0284c7;
-    border-color: #0369a1;
-    color: #fff;
-  }
-  .btn-primary:hover {
-    background: #0369a1;
-    border-color: #38bdf8;
-  }
-  .btn-emerald {
-    background: rgba(16, 185, 129, 0.18);
-    border-color: rgba(16, 185, 129, 0.45);
-    color: #34d399;
-  }
-  .btn-emerald:hover {
-    background: rgba(16, 185, 129, 0.28);
-    border-color: #10b981;
-  }
-  .btn-estop {
-    background: linear-gradient(135deg, #e11d48, #be123c);
-    border: 1px solid #f43f5e;
-    color: #fff;
-    padding: 5px 12px;
-    font-weight: 700;
-    box-shadow: 0 2px 8px rgba(225, 29, 72, 0.35);
-  }
-  .btn-estop:hover {
-    background: #f43f5e;
-  }
-  .btn-mode-cycle {
-    background: rgba(99, 102, 241, 0.16);
-    border: 1px solid rgba(99, 102, 241, 0.45);
-    color: #a5b4fc;
-  }
-  .btn-mode-cycle:hover {
-    background: rgba(99, 102, 241, 0.28);
-    border-color: #818cf8;
-    color: #fff;
-  }
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 14px;
+    }
 
-  /* ================= 主体工作区 (VS Code 架构) ================= */
-  .workbench {
-    flex: 1;
-    display: flex;
-    min-height: 0;
-    overflow: hidden;
-  }
+    .brand {
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+    }
 
-  /* 1. 最左侧 VS Code 活动栏 (Activity Bar) */
-  .activity-bar {
-    width: 48px;
-    background: var(--bg-activity);
-    border-right: 1px solid var(--border-subtle);
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: space-between;
-    padding: 10px 0;
-    flex-shrink: 0;
-    z-index: 10;
-  }
-  .act-top, .act-bottom {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    width: 100%;
-    align-items: center;
-  }
-  .act-btn {
-    width: 36px;
-    height: 36px;
-    border-radius: 8px;
-    border: none;
-    background: transparent;
-    color: var(--text-muted);
-    cursor: pointer;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    position: relative;
-    transition: all 0.15s;
-  }
-  .act-btn:hover {
-    color: var(--text-primary);
-    background: rgba(255, 255, 255, 0.05);
-  }
-  .act-btn.active {
-    color: var(--accent-blue);
-    background: rgba(56, 189, 248, 0.12);
-  }
-  .act-btn.active::before {
-    content: "";
-    position: absolute;
-    left: -6px;
-    top: 8px;
-    bottom: 8px;
-    width: 3px;
-    border-radius: 0 3px 3px 0;
-    background: var(--accent-blue);
-  }
-  .act-btn svg {
-    width: 20px;
-    height: 20px;
-    stroke: currentColor;
-    stroke-width: 1.8;
-    fill: none;
-  }
+    .brand h1 {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 700;
+      letter-spacing: 0.3px;
+      color: #f8fafc;
+    }
 
-  /* 2. 左侧可折叠抽屉侧边栏 (Primary Sidebar) */
-  .sidebar {
-    width: 340px;
-    background: var(--bg-sidebar);
-    border-right: 1px solid var(--border-subtle);
-    display: flex;
-    flex-direction: column;
-    flex-shrink: 0;
-    transition: width 0.2s cubic-bezier(0.4, 0, 0.2, 1), opacity 0.15s ease;
-    overflow: hidden;
-  }
-  .sidebar.collapsed {
-    width: 0;
-    border-right: none;
-    opacity: 0;
-    pointer-events: none;
-  }
-  .sidebar-header {
-    height: 44px;
-    padding: 0 14px;
-    border-bottom: 1px solid var(--border-subtle);
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    flex-shrink: 0;
-  }
-  .sidebar-title {
-    font-size: 12px;
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.6px;
-    color: var(--text-secondary);
-  }
-  .sidebar-collapse-btn {
-    background: transparent;
-    border: none;
-    color: var(--text-muted);
-    cursor: pointer;
-    padding: 4px 6px;
-    border-radius: 4px;
-    font-size: 14px;
-    line-height: 1;
-  }
-  .sidebar-collapse-btn:hover {
-    color: var(--text-primary);
-    background: rgba(255, 255, 255, 0.06);
-  }
+    .brand .sub {
+      color: var(--muted);
+      font-size: 11px;
+      font-family: var(--mono);
+    }
 
-  .sidebar-view {
-    display: none;
-    flex: 1;
-    flex-direction: column;
-    min-height: 0;
-  }
-  .sidebar-view.active {
-    display: flex;
-  }
-  .sidebar-scroll {
-    flex: 1;
-    overflow-y: auto;
-    padding: 14px;
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-  }
-  .sidebar-footer {
-    padding: 12px 14px;
-    border-top: 1px solid var(--border-subtle);
-    background: rgba(15, 20, 32, 0.6);
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
+    .conn-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
 
-  /* 侧边栏内部卡片与紧凑数据行 */
-  .panel-card {
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
-    border-radius: 8px;
-    padding: 12px 14px;
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-  }
-  .panel-card-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    font-size: 12px;
-    font-weight: 700;
-    color: var(--text-primary);
-  }
-  .panel-card-sub {
-    font-size: 11px;
-    color: var(--text-secondary);
-    font-family: Consolas, monospace;
-  }
-  .kv-grid {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 8px;
-  }
-  .kv-box {
-    background: var(--bg-input);
-    border: 1px solid var(--border-subtle);
-    border-radius: 6px;
-    padding: 7px 10px;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-  .kv-label {
-    font-size: 10px;
-    color: var(--text-muted);
-  }
-  .kv-val {
-    font-size: 13px;
-    font-weight: 700;
-    font-family: Consolas, monospace;
-  }
+    select, input[type="number"], button {
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 9px;
+      font-size: 12px;
+      font-family: inherit;
+      outline: none;
+    }
 
-  .slider-item {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    padding-bottom: 10px;
-    border-bottom: 1px solid rgba(148, 163, 184, 0.08);
-  }
-  .slider-item:last-child {
-    padding-bottom: 0;
-    border-bottom: none;
-  }
-  .slider-top {
-    display: flex;
-    justify-content: space-between;
-    align-items: baseline;
-  }
-  .slider-label {
-    font-size: 12px;
-    font-weight: 600;
-    color: var(--text-primary);
-  }
-  .slider-unit {
-    font-size: 11px;
-    font-family: Consolas, monospace;
-    color: var(--accent-blue);
-  }
-  .slider-controls {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-  }
-  input[type="range"] {
-    flex: 1;
-    -webkit-appearance: none;
-    appearance: none;
-    height: 5px;
-    border-radius: 3px;
-    background: #0d121d;
-    border: 1px solid rgba(148, 163, 184, 0.18);
-    outline: none;
-    cursor: pointer;
-  }
-  input[type="range"]::-webkit-slider-thumb {
-    -webkit-appearance: none;
-    appearance: none;
-    width: 14px;
-    height: 14px;
-    border-radius: 50%;
-    background: var(--accent-blue);
-    box-shadow: 0 0 6px rgba(56, 189, 248, 0.6);
-    cursor: pointer;
-    transition: transform 0.1s;
-  }
-  input[type="range"]::-webkit-slider-thumb:hover {
-    transform: scale(1.15);
-  }
-  .num-input {
-    width: 72px;
-    text-align: right;
-    font-family: Consolas, monospace;
-    font-weight: 600;
-    padding: 4px 6px;
-  }
+    select:focus, input[type="number"]:focus {
+      border-color: var(--cyan);
+    }
 
-  /* 3. 主舞台区域 (100% 纯粹波形空间，无多余卡片遮挡) */
-  .main-stage {
-    flex: 1;
-    display: flex;
-    flex-direction: column;
-    min-width: 0;
-    min-height: 0;
-    background: var(--bg-stage);
-  }
+    button {
+      cursor: pointer;
+      font-weight: 600;
+      transition: background 0.12s, border-color 0.12s, transform 0.06s;
+    }
 
-  /* 示波器一体化极简顶栏 */
-  .scope-topbar {
-    min-height: 44px;
-    padding: 8px 14px;
-    background: var(--bg-activity);
-    border-bottom: 1px solid var(--border-subtle);
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    flex-wrap: wrap;
-    flex-shrink: 0;
-  }
-  .scope-bar-left, .scope-bar-center, .scope-bar-right {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-  .scope-bar-right { margin-left: auto; }
-  .view-mode-btn, .ch-pill { white-space: nowrap; flex-shrink: 0; }
-  .view-mode-group { flex-shrink: 0; }
-  @media (max-width: 1600px) {
-    .scope-bar-center { order: 3; flex-basis: 100%; }
-  }
-  .status-led {
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background: var(--accent-rose);
-    box-shadow: 0 0 8px var(--accent-rose);
-  }
-  .status-led.online {
-    background: var(--accent-emerald);
-    box-shadow: 0 0 8px var(--accent-emerald);
-  }
-  .view-mode-group {
-    display: inline-flex;
-    background: #0b0f17;
-    padding: 2px;
-    border-radius: 7px;
-    border: 1px solid var(--border-subtle);
-  }
-  .view-mode-btn {
-    border: none;
-    background: transparent;
-    color: var(--text-secondary);
-    font-size: 11px;
-    font-weight: 600;
-    padding: 4px 10px;
-    border-radius: 5px;
-    cursor: pointer;
-    transition: all 0.15s;
-  }
-  .view-mode-btn.active {
-    background: #0284c7;
-    color: #fff;
-  }
+    button:hover {
+      border-color: #3b4c6e;
+      background: #1d273b;
+    }
 
-  .channel-pills {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-  }
-  .ch-pill {
-    font-size: 11px;
-    font-weight: 600;
-    padding: 4px 10px;
-    border-radius: 14px;
-    cursor: pointer;
-    border: 1px solid var(--border-subtle);
-    background: rgba(255, 255, 255, 0.03);
-    color: var(--text-muted);
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    transition: all 0.15s;
-  }
-  .ch-pill .dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    opacity: 0.4;
-  }
-  .ch-pill.active {
-    background: rgba(255, 255, 255, 0.07);
-    color: var(--text-primary);
-    border-color: rgba(148, 163, 184, 0.35);
-  }
-  .ch-pill.active .dot {
-    opacity: 1;
-  }
+    button:active {
+      transform: translateY(1px);
+    }
 
-  /* 全屏示波器画布 */
-  .canvas-container {
-    flex: 1;
-    position: relative;
-    min-height: 0;
-    width: 100%;
-    padding: 8px 10px;
-  }
-  #scopeCanvas {
-    width: 100%;
-    height: 100%;
-    display: block;
-    border-radius: 8px;
-    border: 1px solid var(--border-subtle);
-  }
+    .btn-primary {
+      background: rgba(56, 189, 248, 0.16);
+      border-color: rgba(56, 189, 248, 0.45);
+      color: var(--cyan);
+    }
+    .btn-primary:hover {
+      background: rgba(56, 189, 248, 0.25);
+      border-color: var(--cyan);
+    }
 
-  /* 4. VS Code 风格底部串口终端抽屉 (默认折叠) */
-  .bottom-drawer {
-    height: 175px;
-    background: var(--bg-activity);
-    border-top: 1px solid var(--border-subtle);
-    display: flex;
-    flex-direction: column;
-    flex-shrink: 0;
-  }
-  .bottom-drawer.hidden {
-    display: none;
-  }
-  .drawer-tabs {
-    height: 32px;
-    padding: 0 14px;
-    border-bottom: 1px solid var(--border-subtle);
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-  }
-  .terminal-output {
-    flex: 1;
-    background: #070a10;
-    color: #94a3b8;
-    font-family: "JetBrains Mono", Consolas, monospace;
-    font-size: 11px;
-    line-height: 1.5;
-    padding: 8px 14px;
-    overflow-y: auto;
-    user-select: text;
-  }
-  .terminal-input-bar {
-    display: flex;
-    gap: 8px;
-    padding: 6px 14px;
-    background: var(--bg-sidebar);
-    border-top: 1px solid var(--border-subtle);
-  }
+    .btn-start {
+      background: rgba(16, 185, 129, 0.16);
+      border-color: rgba(16, 185, 129, 0.45);
+      color: var(--emerald);
+    }
+    .btn-start:hover {
+      background: rgba(16, 185, 129, 0.28);
+      border-color: var(--emerald);
+    }
 
-  /* 白盒标志小胶囊 */
-  .flag-grid {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 6px;
-  }
-  .flag-chip {
-    font-size: 11px;
-    padding: 5px 8px;
-    border-radius: 5px;
-    background: var(--bg-input);
-    border: 1px solid var(--border-subtle);
-    color: var(--text-muted);
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    font-family: Consolas, "Microsoft YaHei", monospace;
-  }
-  .flag-chip.on {
-    background: rgba(16, 185, 129, 0.16);
-    border-color: rgba(16, 185, 129, 0.5);
-    color: #34d399;
-    font-weight: 700;
-  }
+    .btn-stop {
+      background: rgba(244, 63, 94, 0.22);
+      border-color: rgba(244, 63, 94, 0.6);
+      color: #fda4af;
+    }
+    .btn-stop:hover {
+      background: rgba(244, 63, 94, 0.34);
+      border-color: var(--rose);
+      color: #fff;
+    }
 
-  /* ================= 底部 VS Code 状态栏 ================= */
-  .statusbar {
-    height: 24px;
-    background: #090d14;
-    border-top: 1px solid var(--border-subtle);
-    padding: 0 12px;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    font-size: 11px;
-    color: var(--text-secondary);
-    flex-shrink: 0;
-  }
-  .status-left, .status-right {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-  }
-  .status-item {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    cursor: pointer;
-    padding: 1px 6px;
-    border-radius: 4px;
-  }
-  .status-item:hover {
-    background: rgba(255, 255, 255, 0.06);
-    color: #fff;
-  }
-  .pill-badge {
-    padding: 2px 8px;
-    border-radius: 4px;
-    font-weight: 600;
-    font-size: 11px;
-    background: rgba(255, 255, 255, 0.05);
-    color: var(--text-secondary);
-  }
-  .pill-badge.ok {
-    background: rgba(16, 185, 129, 0.2);
-    color: #34d399;
-  }
-  .pill-badge.warn {
-    background: rgba(245, 158, 11, 0.2);
-    color: #fbbf24;
-  }
-  .pill-badge.err {
-    background: rgba(244, 63, 94, 0.25);
-    color: #fb7185;
-  }
+    .badges {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
 
-  ::-webkit-scrollbar {
-    width: 6px;
-    height: 6px;
-  }
-  ::-webkit-scrollbar-track {
-    background: transparent;
-  }
-  ::-webkit-scrollbar-thumb {
-    background: rgba(148, 163, 184, 0.2);
-    border-radius: 3px;
-  }
-  ::-webkit-scrollbar-thumb:hover {
-    background: rgba(148, 163, 184, 0.4);
-  }
-</style>
+    .badge {
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 4px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--muted);
+      white-space: nowrap;
+    }
+
+    .badge.ok {
+      border-color: rgba(16, 185, 129, 0.5);
+      background: rgba(16, 185, 129, 0.14);
+      color: var(--emerald);
+    }
+
+    .badge.warn {
+      border-color: rgba(251, 191, 36, 0.55);
+      background: rgba(251, 191, 36, 0.14);
+      color: var(--amber);
+    }
+
+    .badge.err {
+      border-color: rgba(244, 63, 94, 0.6);
+      background: rgba(244, 63, 94, 0.18);
+      color: #fda4af;
+    }
+
+    .badge.info {
+      border-color: rgba(56, 189, 248, 0.5);
+      background: rgba(56, 189, 248, 0.14);
+      color: var(--cyan);
+    }
+
+    .main-grid {
+      flex: 1;
+      display: grid;
+      grid-template-columns: 350px 1fr;
+      gap: 10px;
+      min-height: 540px;
+    }
+
+    @media (max-width: 980px) {
+      .main-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .section-title {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.9px;
+      color: var(--muted);
+      font-weight: 700;
+      margin: 0 0 6px;
+    }
+
+    .cmd-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+
+    .cmd-grid button {
+      padding: 9px 10px;
+      font-size: 12.5px;
+    }
+
+    .dial-wrap {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px;
+    }
+
+    #dialCanvas {
+      width: 240px;
+      height: 240px;
+      cursor: grab;
+      touch-action: none;
+      display: block;
+    }
+
+    #dialCanvas:active {
+      cursor: grabbing;
+    }
+
+    .dial-hint {
+      font-size: 11px;
+      color: var(--muted);
+      margin-top: 4px;
+    }
+
+    .target-row {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+    }
+
+    .target-row input[type="number"] {
+      flex: 1;
+      font-family: var(--mono);
+      font-size: 14px;
+      font-weight: 600;
+    }
+
+    input[type="range"] {
+      width: 100%;
+      accent-color: var(--amber);
+      cursor: pointer;
+    }
+
+    .preset-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 6px;
+    }
+
+    .preset-grid button {
+      padding: 5px 4px;
+      font-family: var(--mono);
+      font-size: 11.5px;
+    }
+
+    .readout-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 7px;
+    }
+
+    .metric {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 9px;
+    }
+
+    .metric .label {
+      font-size: 10.5px;
+      color: var(--muted);
+      margin-bottom: 2px;
+    }
+
+    .metric .val {
+      font-family: var(--mono);
+      font-size: 15px;
+      font-weight: 700;
+      color: #f8fafc;
+    }
+
+    .metric .val.cyan { color: var(--cyan); }
+    .metric .val.emerald { color: var(--emerald); }
+    .metric .val.amber { color: var(--amber); }
+    .metric .val.rose { color: var(--rose); }
+
+    .scope-card {
+      padding: 10px 12px;
+      gap: 8px;
+      min-height: 540px;
+    }
+
+    .scope-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .scope-legend {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 14px;
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+
+    .dot {
+      display: inline-block;
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      margin-right: 5px;
+    }
+
+    .scope-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .scope-canvas-wrap {
+      position: relative;
+      flex: 1;
+      min-height: 460px;
+      background: #090d14;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+    }
+
+    #scopeCanvas {
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+  </style>
 </head>
 <body>
-
-  <!-- ================= 主体工作台 (左侧活动栏 + 可折叠分类侧边栏 + 全屏纯享波形舞台) ================= -->
-  <div class="workbench">
-
-    <!-- 1. 最左侧 VS Code 活动栏 (Activity Bar) -->
-    <aside class="activity-bar">
-      <div class="act-top">
-        <!-- 视图 1: 串口连接、基础控制指令与传感器状态 -->
-        <button id="actBtn_device" class="act-btn active" onclick="switchSidebarTab('device')" title="设备连接与控制指令 (Ctrl+B 折叠/展开)">
-          <svg viewBox="0 0 24 24"><rect x="2" y="7" width="20" height="10" rx="2"/><line x1="6" y1="12" x2="6.01" y2="12"/><line x1="10" y1="12" x2="10.01" y2="12"/><path d="M15 12h3"/></svg>
-        </button>
-        <!-- 视图 2: 在线 LQR 调参与零位微调 -->
-        <button id="actBtn_tuning" class="act-btn" onclick="switchSidebarTab('tuning')" title="在线参数调节 (LQR / ZERO / PK1~PK4)">
-          <svg viewBox="0 0 24 24"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
-        </button>
-        <!-- 视图 3: 轨迹模式与自定义角度发生器 -->
-        <button id="actBtn_traj" class="act-btn" onclick="switchSidebarTab('traj')" title="轨迹模式与自定义目标 (CMD=0x04)">
-          <svg viewBox="0 0 24 24"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
-        </button>
-        <!-- 视图 4: 伺服白盒监控与微调标定 (不使用时完全隐藏) -->
-        <button id="actBtn_diag" class="act-btn" onclick="switchSidebarTab('diag')" title="伺服白盒监控与高级微调 (DBG / 0x05 / 0x06)">
-          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-        </button>
-      </div>
-      <div class="act-bottom">
-        <button id="actBtn_terminal" class="act-btn" onclick="toggleBottomDrawer()" title="打开/隐藏底部串口终端 (Ctrl+`)">
-          <svg viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
-        </button>
-      </div>
-    </aside>
-
-    <!-- 2. 左侧可折叠侧边栏 (按功能模块按需展示，不切过去绝不杂乱显示) -->
-    <aside id="leftSidebar" class="sidebar">
-      <div class="sidebar-header">
-        <span id="sidebarTitle" class="sidebar-title">设备连接与硬件控制</span>
-        <button class="sidebar-collapse-btn" onclick="toggleSidebar()" title="收起侧边栏以全屏看波形 (Ctrl+B)">«</button>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <h1>J280 Furuta Neural Studio</h1>
+        <span class="sub">40B Binary · Static-Friction Lock</span>
       </div>
 
-      <!-- 视图 1: 串口连接 + 硬件控制指令 + 底层传感器读数 -->
-      <div id="view_device" class="sidebar-view active">
-        <div class="sidebar-scroll">
-          <div class="panel-card" style="border-color:rgba(56,189,248,.35);">
-            <div class="panel-card-header">
-              <span>📡 板卡状态同步</span>
-              <span id="boardSyncBadge" class="pill-badge warn">等待回读</span>
-            </div>
-            <div id="boardStateSummary" style="font-size:12px;line-height:1.9;color:var(--text-secondary);">连接后自动读取板卡模式、目标、参数与开关状态。</div>
-            <button class="btn btn-sm" style="margin-top:8px;" onclick="queryHardwareParams()">立即回读全部状态</button>
-            <details style="font-size:11px;margin-top:10px;color:var(--text-secondary);">
-              <summary style="cursor:pointer;">完整板卡状态</summary>
-              <pre id="boardStateDetails" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:320px;overflow:auto;margin-top:8px;">尚未收到完整状态帧</pre>
-            </details>
-          </div>
-
-          <!-- 串口连接卡片 -->
-          <div class="panel-card">
-            <div class="panel-card-header">
-              <span>🔌 串口连接配置</span>
-              <button class="btn btn-sm" onclick="refreshPorts()">🔍 扫描端口</button>
-            </div>
-            <div style="display:flex;gap:6px;">
-              <select id="portSelect" style="flex:1;"></select>
-              <select id="baudSelect" style="width:86px;">
-                <option value="115200" selected>115200</option>
-              </select>
-            </div>
-            <button id="btnConnect" class="btn btn-primary" style="width:100%;" onclick="toggleConnect()">连接板卡串口</button>
-          </div>
-
-          <!-- 硬件快捷控制卡片 -->
-          <div class="panel-card">
-            <div class="panel-card-header">
-              <span>🕹️ 板卡动作与校准指令</span>
-            </div>
-            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
-              <button class="btn btn-emerald" onclick="sendCharCmd('1')">🚀 合闸起摆 ('1')</button>
-              <button class="btn" onclick="sendCharCmd('S')">⏯ 启停切换 ('S')</button>
-              <button class="btn" onclick="sendCharCmd('C')">🎯 垂直标定 ('C')</button>
-              <button id="btnSw2" class="btn" onclick="sendCharCmd('Z')">📐 SW2 / Z · 依模式执行</button>
-            </div>
-            <button id="btnModeSidebar" class="btn btn-mode-cycle" style="width:100%;margin-top:2px;" onclick="cycleHardwareMode()">
-              🔄 当前: Mode 0 (0°自平衡) · 点击切换
-            </button>
-            <div style="display:flex;gap:8px;margin-top:2px;">
-              <button class="btn btn-sm" style="flex:1;" onclick="queryHardwareParams()">🔍 回读全部状态 ('V')</button>
-              <button class="btn btn-sm" style="flex:1;" onclick="exportCsv()">📁 导出 CSV</button>
-            </div>
-          </div>
-
-          <!-- 蓝虚线参考延迟调节 (Tab 1 快捷入口) -->
-          <div class="panel-card" style="border-color:rgba(56,189,248,.35);">
-            <div class="panel-card-header">
-              <span>⏱️ 蓝虚线参考延迟 (Ref Delay)</span>
-              <span id="refDelayEchoTab1" class="panel-card-sub" style="color:var(--accent-blue);font-weight:700;">+0 ms</span>
-            </div>
-            <div style="font-size:10px;color:var(--text-muted);margin-top:2px;">
-              仅对齐显示中的蓝色参考，不改变板端控制或实际运动。
-            </div>
-            <div style="display:flex;align-items:center;justify-content:space-between;margin-top:6px;gap:6px;">
-              <label style="font-size:11px;color:var(--accent-blue);cursor:pointer;display:flex;align-items:center;gap:4px;">
-                <input type="checkbox" id="chkAutoDelayFitTab1" checked onchange="toggleAutoDelayFit(this.checked)"> 自动拟合
-              </label>
-              <button class="btn btn-sm btn-primary" style="padding:2px 8px;font-size:11px;" onclick="autoFitMode3Delay(true)">✨ 开始拟合</button>
-            </div>
-            <div id="delayFitStatusTab1" style="font-size:10px;color:var(--text-muted);margin-top:5px;">等待 Mode 3 正弦运行</div>
-            <div class="slider-controls" style="margin-top:6px;">
-              <button class="btn btn-sm" onclick="stepRefDelay(-50)">-50</button>
-              <button class="btn btn-sm" onclick="stepRefDelay(-10)">-10</button>
-              <input type="range" id="rng_refDelayTab1" min="-2500" max="2500" step="5" value="0" oninput="setRefDelay(this.value)">
-              <button class="btn btn-sm" onclick="stepRefDelay(10)">+10</button>
-              <button class="btn btn-sm" onclick="stepRefDelay(50)">+50</button>
-              <button class="btn btn-sm" onclick="setRefDelay(0)">0</button>
-            </div>
-          </div>
-
-          <!-- 底层传感器与编码器状态 (按用户要求收纳在左侧栏) -->
-          <div class="panel-card">
-            <div class="panel-card-header">
-              <span>📡 传感器与编码器底层读数</span>
-            </div>
-            <div class="kv-grid">
-              <div class="kv-box">
-                <span class="kv-label">ADC / 有效零位 ZR</span>
-                <span id="valAdcZr" class="kv-val" style="color:var(--accent-blue)">---- / 3196</span>
-              </div>
-              <div class="kv-box">
-                <span class="kv-label">零位偏差 Δ</span>
-                <span id="subAdcDelta" class="kv-val" style="color:var(--text-secondary)">+0 码</span>
-              </div>
-              <div class="kv-box">
-                <span class="kv-label">编码器脉冲 PLS</span>
-                <span id="valPulse" class="kv-val" style="color:var(--accent-amber)">+00000 pls</span>
-              </div>
-              <div class="kv-box">
-                <span class="kv-label">板载按键 SW1~4</span>
-                <span id="subKey" class="kv-val" style="color:var(--text-secondary)">1111</span>
-              </div>
-            </div>
-          </div>
-
-        </div>
+      <div class="conn-bar">
+        <select id="portSelect" title="Serial COM Port"></select>
+        <button id="btnRefreshPorts" title="Refresh COM Ports">&#8635;</button>
+        <select id="baudSelect" title="UART Baud Rate">
+          <option value="2000000" selected>2,000,000 bps</option>
+          <option value="1000000">1,000,000 bps</option>
+          <option value="921600">921,600 bps</option>
+          <option value="460800">460,800 bps</option>
+          <option value="115200">115,200 bps</option>
+        </select>
+        <button id="btnConnect" class="btn-primary">Connect</button>
       </div>
 
-      <!-- 视图 2: 在线 LQR 调参与零位微调 (含 LQR 四状态分量实时读数) -->
-      <div id="view_tuning" class="sidebar-view">
-        <div class="sidebar-scroll">
-
-          <!-- LQR 四状态瞬时分量 (仅在调参面板展示，平时不占主界面) -->
-          <div class="panel-card" style="padding:10px 12px;">
-            <div class="panel-card-header">
-              <span>📊 LQR 四状态瞬时输出分量</span>
-            </div>
-            <div class="kv-grid">
-              <div class="kv-box">
-                <span class="kv-label">PK1 (θ) / PK2 (dθ)</span>
-                <span id="valPk12" class="kv-val" style="color:var(--accent-emerald);font-size:12px;">+0000 / +0000</span>
-              </div>
-              <div class="kv-box">
-                <span class="kv-label">PK3 (α) / PK4 (dα)</span>
-                <span id="valPk34" class="kv-val" style="color:#a7f3d0;font-size:12px;">+0000 / +0000</span>
-              </div>
-            </div>
-          </div>
-
-          <!-- 零位微调卡片 -->
-          <div class="panel-card">
-            <div class="panel-card-header">
-              <span>🎯 垂直绝对零位 (0x02)</span>
-              <span id="zeroPhysLbl" class="panel-card-sub" style="color:var(--accent-emerald);">3196 (+0.00°)</span>
-            </div>
-            <div class="slider-controls">
-              <button class="btn btn-sm" onclick="nudgeZero(-5)">-5</button>
-              <button class="btn btn-sm" onclick="nudgeZero(-1)">-1</button>
-              <input type="range" id="rng_ZERO" min="2800" max="3600" step="1" value="3196" oninput="onZeroInput(this.value)">
-              <button class="btn btn-sm" onclick="nudgeZero(1)">+1</button>
-              <button class="btn btn-sm" onclick="nudgeZero(5)">+5</button>
-              <input type="number" id="num_ZERO" class="num-input" min="0" max="4095" value="3196" style="width:58px;" onchange="onZeroInput(this.value, true)">
-            </div>
-            <div style="display:flex;gap:8px;">
-              <button class="btn btn-sm" style="flex:1;" onclick="captureAdcAsZero()">采当前 ADC</button>
-              <button class="btn btn-sm" style="flex:1;" onclick="onZeroInput(3196, true)">复位 3196</button>
-            </div>
-          </div>
-
-          <!-- 6 项核心 LQR 与起摆参数卡片 -->
-          <div class="panel-card">
-            <div class="panel-card-header">
-              <span>⚡ 状态反馈增益 (0x01)</span>
-              <select id="presetSelect" onchange="applyPreset(this.value)" style="padding:2px 6px;font-size:11px;">
-                <option value="solidified">🏆 固化基准 (Mode 0)</option>
-                <option value="mode1_servo">🎯 伺服柔化阻尼 (Mode 1)</option>
-                <option value="stiff">⚡ 强刚度抗扰</option>
-              </select>
-            </div>
-
-            <p id="paramSourceLabel" style="font-size:11px;color:var(--accent-amber);margin:6px 0;">等待板卡配置回读</p>
-            <div class="slider-item">
-              <div class="slider-top">
-                <span class="slider-label">K1 · 摆杆直立刚度</span>
-                <span id="phys_K1" class="slider-unit">-16.113 V/rad</span>
-              </div>
-              <div class="slider-controls">
-                <button class="btn btn-sm" onclick="stepParam('K1', -250)">-</button>
-                <input type="range" id="rng_K1" min="-40000" max="-5000" step="100" value="-16500" oninput="onParamChange('K1', this.value)">
-                <button class="btn btn-sm" onclick="stepParam('K1', 250)">+</button>
-                <input type="number" id="num_K1" class="num-input" value="-16500" step="100" onchange="onParamChange('K1', this.value, true)">
-              </div>
-            </div>
-
-            <div class="slider-item">
-              <div class="slider-top">
-                <span class="slider-label">K2 · 摆杆速度阻尼</span>
-                <span id="phys_K2" class="slider-unit">-0.996 V/(rad/s)</span>
-              </div>
-              <div class="slider-controls">
-                <button class="btn btn-sm" onclick="stepParam('K2', -20)">-</button>
-                <input type="range" id="rng_K2" min="-5000" max="-100" step="10" value="-1020" oninput="onParamChange('K2', this.value)">
-                <button class="btn btn-sm" onclick="stepParam('K2', 20)">+</button>
-                <input type="number" id="num_K2" class="num-input" value="-1020" step="10" onchange="onParamChange('K2', this.value, true)">
-              </div>
-            </div>
-
-            <div class="slider-item">
-              <div class="slider-top">
-                <span class="slider-label">K3 · 转臂位置刚度</span>
-                <span id="phys_K3" class="slider-unit">-0.586 V/rad</span>
-              </div>
-              <div class="slider-controls">
-                <button class="btn btn-sm" onclick="stepParam('K3', -50)">-</button>
-                <input type="range" id="rng_K3" min="-10000" max="0" step="50" value="-600" oninput="onParamChange('K3', this.value)">
-                <button class="btn btn-sm" onclick="stepParam('K3', 50)">+</button>
-                <input type="number" id="num_K3" class="num-input" value="-600" step="50" onchange="onParamChange('K3', this.value, true)">
-              </div>
-            </div>
-
-            <div class="slider-item">
-              <div class="slider-top">
-                <span class="slider-label">K4_min · 转臂低速阻尼</span>
-                <span id="phys_K4_min" class="slider-unit">-4.688 V/(rad/s)</span>
-              </div>
-              <div class="slider-controls">
-                <button class="btn btn-sm" onclick="stepParam('K4_min', -100)">-</button>
-                <input type="range" id="rng_K4_min" min="-10000" max="0" step="50" value="-4800" oninput="onParamChange('K4_min', this.value)">
-                <button class="btn btn-sm" onclick="stepParam('K4_min', 100)">+</button>
-                <input type="number" id="num_K4_min" class="num-input" value="-4800" step="50" onchange="onParamChange('K4_min', this.value, true)">
-              </div>
-            </div>
-
-            <div class="slider-item">
-              <div class="slider-top">
-                <span class="slider-label">K4_max · 转臂高速阻尼</span>
-                <span id="phys_K4_max" class="slider-unit">-3.125 V/(rad/s)</span>
-              </div>
-              <div class="slider-controls">
-                <button class="btn btn-sm" onclick="stepParam('K4_max', -100)">-</button>
-                <input type="range" id="rng_K4_max" min="-10000" max="0" step="50" value="-3200" oninput="onParamChange('K4_max', this.value)">
-                <button class="btn btn-sm" onclick="stepParam('K4_max', 100)">+</button>
-                <input type="number" id="num_K4_max" class="num-input" value="-3200" step="50" onchange="onParamChange('K4_max', this.value, true)">
-              </div>
-            </div>
-
-            <div class="slider-item">
-              <div class="slider-top">
-                <span class="slider-label">KICK · 起摆冲顶推力</span>
-                <span id="phys_KICK" class="slider-unit">13.08 rad/s²</span>
-              </div>
-              <div class="slider-controls">
-                <button class="btn btn-sm" onclick="stepParam('KICK', -20000)">-</button>
-                <input type="range" id="rng_KICK" min="300000" max="2000000" step="10000" value="857222" oninput="onParamChange('KICK', this.value)">
-                <button class="btn btn-sm" onclick="stepParam('KICK', 20000)">+</button>
-                <input type="number" id="num_KICK" class="num-input" value="857222" step="10000" onchange="onParamChange('KICK', this.value, true)">
-              </div>
-            </div>
-          </div>
-
-        </div>
-
-        <div class="sidebar-footer">
-          <div style="display:flex;justify-content:space-between;align-items:center;">
-            <label style="font-size:12px;color:var(--accent-amber);font-weight:600;cursor:pointer;display:flex;align-items:center;gap:6px;">
-              <input type="checkbox" id="chkLiveSync" checked> ⚡ 拖动滑块实时下发
-            </label>
-            <button class="btn btn-sm" onclick="resetHardwareParams()">⏪ 复位默认</button>
-          </div>
-          <div style="display:flex;gap:8px;">
-            <button class="btn btn-primary" style="flex:2;" onclick="applyAllParams(false)">📤 立即注入板卡</button>
-            <button class="btn" style="flex:1;" onclick="saveLocalConfig()">💾 保存</button>
-          </div>
-        </div>
+      <div class="badges">
+        <span id="badgeLink" class="badge">OFFLINE</span>
+        <span id="badgeFsm" class="badge">FSM: --</span>
+        <span id="badgeMotor" class="badge">MOTOR: --</span>
+        <span id="badgeCalib" class="badge">CALIB: --</span>
+        <span id="badgeLock" class="badge">LOCK: --</span>
+        <span id="badgeLimit" class="badge" style="display:none;">SOFT LIMIT</span>
       </div>
+    </header>
 
-      <!-- 视图 3: 轨迹与模式控制 (CMD=0x04) -->
-      <div id="view_traj" class="sidebar-view">
-        <div class="sidebar-scroll">
-          <!-- Mode 2 自定义定点与独立角度补偿 -->
-          <div class="panel-card" style="border-color:rgba(56,189,248,.4);">
-            <div class="panel-card-header">
-              <span>🎯 Mode 2 · 自定义定点与独立补偿</span>
-              <span id="subMode2Info" class="panel-card-sub" style="color:var(--accent-blue);">目标 0.00° · 补偿 +0.00°</span>
-            </div>
-
-            <!-- 理想目标设置 -->
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-              <label for="mode2TargetDeg" style="font-size:12px;font-weight:600;color:var(--text-primary);">📍 理想目标角度 (°)</label>
-              <input id="mode2TargetDeg" type="number" value="0" min="-360" max="360" step="0.1" style="width:130px;text-align:right;" onkeydown="if(event.key==='Enter') sendMode2Target()">
-              <button id="btnMode2Send" class="btn btn-primary" onclick="sendMode2Target()">发送</button>
-            </div>
-            <div class="slider-controls" style="margin-top:6px;">
-              <button class="btn btn-sm" onclick="stepMode2Target(-5)">-5°</button>
-              <button class="btn btn-sm" onclick="stepMode2Target(-1)">-1°</button>
-              <input type="range" id="rng_mode2Target" min="-360" max="360" step="0.5" value="0" oninput="onMode2TargetSlider(this.value, false)" onchange="onMode2TargetSlider(this.value, true)">
-              <button class="btn btn-sm" onclick="stepMode2Target(1)">+1°</button>
-              <button class="btn btn-sm" onclick="stepMode2Target(5)">+5°</button>
-              <button class="btn btn-sm" onclick="sendMode2Target(0)">0°</button>
-            </div>
-            <div style="display:flex;gap:6px;margin-top:6px;flex-wrap:wrap;">
-              <button class="btn btn-sm" style="flex:1;" onclick="sendMode2Target(0)">回到 0°</button>
-              <button class="btn btn-sm" style="flex:1;" onclick="sendMode2Target(45)">+45°</button>
-              <button class="btn btn-sm" style="flex:1;" onclick="sendMode2Target(-45)">−45°</button>
-              <button class="btn btn-sm" style="flex:1;" onclick="sendMode2Target(120)">+120°</button>
-              <button id="btnMode2Step" class="btn btn-sm" onclick="sendCharCmd('Z')" disabled>SW2 · 目标 +5°</button>
-            </div>
-
-            <hr style="border:0;border-top:1px solid rgba(148,163,184,0.15);margin:12px 0 8px 0;">
-
-            <!-- 独立角度补偿 -->
-            <div style="display:flex;justify-content:space-between;align-items:center;">
-              <span style="font-size:12px;font-weight:600;color:var(--accent-emerald);">⚖️ 独立角度补偿 (Offset)</span>
-              <span id="mode2OffsetEcho" style="font-size:11px;font-family:Consolas,monospace;color:var(--accent-emerald);">+0.00°</span>
-            </div>
-            <div style="font-size:10px;color:var(--text-muted);margin-top:2px;">
-              只偏移控制参考，编码器原点与蓝色理想目标不变。补偿范围 ±30.0°。
-            </div>
-            <div class="slider-controls" style="margin-top:6px;">
-              <button class="btn btn-sm" onclick="stepMode2Offset(-5)">-5°</button>
-              <button class="btn btn-sm" onclick="stepMode2Offset(-1)">-1°</button>
-              <button class="btn btn-sm" onclick="stepMode2Offset(-0.2)">-0.2°</button>
-              <input type="range" id="rng_mode2Offset" min="-30" max="30" step="0.1" value="0" oninput="onMode2OffsetSlider(this.value, false)" onchange="onMode2OffsetSlider(this.value, true)">
-              <button class="btn btn-sm" onclick="stepMode2Offset(0.2)">+0.2°</button>
-              <button class="btn btn-sm" onclick="stepMode2Offset(1)">+1°</button>
-              <button class="btn btn-sm" onclick="stepMode2Offset(5)">+5°</button>
-              <button class="btn btn-sm" onclick="sendMode2Offset(0)">0°</button>
-            </div>
-
-            <div id="mode2SentTarget" style="color:var(--accent-blue);font-size:12px;margin-top:10px;font-family:Consolas,monospace;">
-              目标: +0.00° · 补偿: +0.00° · 执行参考: +0.00°
-            </div>
-            <p style="font-size:10px;line-height:1.6;color:var(--text-muted);margin-top:6px;">说明：独立角度补偿只偏移控制参考，不计入目标角度。蓝虚线为纯目标角度，补偿静默作用于控制环。</p>
-          </div>
-
-          <!-- Mode 3 可调振幅正弦与独立角度补偿 -->
-          <div class="panel-card" style="border-color:rgba(168,85,247,.4);">
-            <div class="panel-card-header">
-              <span>🌊 Mode 3 · 可调振幅正弦</span>
-              <span class="panel-card-sub">0.2 Hz · 默认 ±25°</span>
-            </div>
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-              <label for="mode3AmplitudeDeg" style="font-size:12px;font-weight:600;color:var(--text-primary);">振幅（真实角度 °）</label>
-              <input id="mode3AmplitudeDeg" type="number" value="25" min="0" max="360" step="0.1" style="width:130px;text-align:right;" onkeydown="if(event.key==='Enter') sendMode3Amplitude()">
-              <button id="btnMode3Send" class="btn btn-primary" onclick="sendMode3Amplitude()">切入</button>
-            </div>
-            <div class="slider-controls" style="margin-top:6px;">
-              <button class="btn btn-sm" onclick="stepMode3Amp(-5)">-5°</button>
-              <button class="btn btn-sm" onclick="stepMode3Amp(-1)">-1°</button>
-              <input type="range" id="rng_mode3Amp" min="0" max="360" step="0.5" value="25" oninput="onMode3AmpSlider(this.value, false)" onchange="onMode3AmpSlider(this.value, true)">
-              <button class="btn btn-sm" onclick="stepMode3Amp(1)">+1°</button>
-              <button class="btn btn-sm" onclick="stepMode3Amp(5)">+5°</button>
-              <button id="btnMode3Step" class="btn btn-sm" onclick="sendCharCmd('Z')" disabled>SW2 +5°</button>
-            </div>
-
-            <hr style="border:0;border-top:1px solid rgba(148,163,184,0.15);margin:12px 0 8px 0;">
-
-            <!-- 独立角度误差补偿 -->
-            <div style="display:flex;justify-content:space-between;align-items:center;">
-              <span style="font-size:12px;font-weight:600;color:var(--accent-purple);">⚖️ 独立角度补偿 (0x08)</span>
-              <span id="mode3OffsetEcho" style="font-size:11px;font-family:Consolas,monospace;color:var(--accent-purple);">+0.00°</span>
-            </div>
-            <div style="font-size:10px;color:var(--text-muted);margin-top:2px;">
-              偏移正弦旋转中心，保持编码器零点与蓝色波形不变。范围 ±30.0°。
-            </div>
-            <div class="slider-controls" style="margin-top:6px;">
-              <button class="btn btn-sm m3-live" onclick="sendMode3OffsetStep(-5)">-5°</button>
-              <button class="btn btn-sm m3-live" onclick="sendMode3OffsetStep(-1)">-1°</button>
-              <button class="btn btn-sm m3-live" onclick="sendMode3OffsetStep(-0.2)">-0.2°</button>
-              <input type="range" id="rng_mode3Offset" min="-30" max="30" step="0.1" value="0" oninput="onMode3OffsetSlider(this.value, false)" onchange="onMode3OffsetSlider(this.value, true)">
-              <button class="btn btn-sm m3-live" onclick="sendMode3OffsetStep(0.2)">+0.2°</button>
-              <button class="btn btn-sm m3-live" onclick="sendMode3OffsetStep(1)">+1°</button>
-              <button class="btn btn-sm m3-live" onclick="sendMode3OffsetStep(5)">+5°</button>
-              <button class="btn btn-sm m3-live" onclick="sendMode3Offset(0)">0°</button>
-            </div>
-
-            <hr style="border:0;border-top:1px solid rgba(148,163,184,0.15);margin:12px 0 8px 0;">
-
-            <label for="mode3LiveDeg" style="font-size:12px;font-weight:600;color:#38bdf8;">🎯 蓝线连续目标（真实 °）</label>
-            <div style="display:flex;gap:6px;margin-top:6px;flex-wrap:wrap;">
-              <input id="mode3LiveDeg" type="number" min="-360" max="360" step="0.1" value="0" style="width:90px;" onkeydown="if(event.key==='Enter') sendMode3Live()">
-              <button id="btnMode3Live" class="btn m3-live" onclick="sendMode3Live()" disabled>设置并保持</button>
-              <button id="btnMode3Resume" class="btn m3-live" onclick="sendMode3Amplitude()" disabled>恢复正弦</button>
-            </div>
-            <div id="mode3LiveReadback" style="font-size:12px;color:#38bdf8;margin-top:8px;">等待新版固件回读</div>
-            <div id="mode3SentAmplitude" style="color:#c084fc;font-size:12px;margin-top:8px;">等待板卡振幅回读</div>
-          </div>
-
-          <!-- 蓝虚线参考延迟调节卡片 (Tab 3 轨迹控制专属) -->
-          <div class="panel-card" style="border-color:rgba(56,189,248,.45);">
-            <div class="panel-card-header">
-              <span>⏱️ 蓝虚线参考延迟调节 (Ref Delay)</span>
-              <span id="refDelayEcho" class="panel-card-sub" style="color:var(--accent-blue);font-weight:700;">+0 ms (0.00 s)</span>
-            </div>
-            <div style="font-size:10px;color:var(--text-muted);margin-top:2px;">
-              仅平移显示中的蓝色参考，不改变板端控制或实际运动。延迟按 5 秒周期折算；手动调节会关闭自动拟合。
-            </div>
-
-            <!-- 自动拟合控制行 -->
-            <div style="display:flex;align-items:center;justify-content:space-between;margin-top:8px;padding:6px 8px;background:rgba(56,189,248,.08);border-radius:6px;border:1px solid rgba(56,189,248,.2);">
-              <label style="font-size:11px;font-weight:600;color:var(--accent-blue);cursor:pointer;display:flex;align-items:center;gap:6px;">
-                <input type="checkbox" id="chkAutoDelayFit" checked onchange="toggleAutoDelayFit(this.checked)"> ⚡ 运行中逐步拟合
-              </label>
-              <button class="btn btn-sm btn-primary" onclick="autoFitMode3Delay(true)" title="使用近期有效遥测，逐步调整显示延迟">✨ 开始拟合</button>
-            </div>
-            <div id="delayFitStatus" style="font-size:10px;color:var(--text-muted);margin-top:5px;">等待 Mode 3 正弦运行</div>
-
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:8px;">
-              <label for="inp_refDelayMs" style="font-size:12px;font-weight:600;color:var(--text-primary);">📍 手动微调 (ms)</label>
-              <input id="inp_refDelayMs" type="number" min="-2500" max="2500" step="5" value="0" style="width:100px;text-align:right;" oninput="onRefDelayInputChange(this.value)">
-              <button class="btn btn-sm" onclick="setRefDelay(0)">归零</button>
-            </div>
-            <div class="slider-controls" style="margin-top:6px;">
-              <button class="btn btn-sm" onclick="stepRefDelay(-50)">-50</button>
-              <button class="btn btn-sm" onclick="stepRefDelay(-10)">-10</button>
-              <input type="range" id="rng_refDelay" min="-2500" max="2500" step="5" value="0" oninput="setRefDelay(this.value)">
-              <button class="btn btn-sm" onclick="stepRefDelay(10)">+10</button>
-              <button class="btn btn-sm" onclick="stepRefDelay(50)">+50</button>
-              <button class="btn btn-sm" onclick="stepRefDelay(100)">+100</button>
-            </div>
-            <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap;">
-              <button class="btn btn-sm" style="flex:1;" onclick="setRefDelay(0)">0 ms</button>
-              <button class="btn btn-sm" style="flex:1;" onclick="setRefDelay(200)">+200 ms</button>
-              <button class="btn btn-sm" style="flex:1;" onclick="setRefDelay(500)">+500 ms</button>
-              <button class="btn btn-sm" style="flex:1;" onclick="setRefDelay(800)">+800 ms</button>
-              <button class="btn btn-sm" style="flex:1;" onclick="setRefDelay(1000)">+1.0 s</button>
-            </div>
-          </div>
-
-          <div class="panel-card">
-            <div class="panel-card-header">
-              <span>🚀 模式选择</span>
-              <span id="activeModeTag" class="panel-card-sub" style="color:var(--accent-amber);">尚未指定</span>
-            </div>
-            <div style="display:flex;flex-direction:column;gap:8px;">
-              <button id="btnSlot0" class="btn" style="justify-content:flex-start;padding:10px 12px;" onclick="selectSlotMode(0)">
-                <span>🛡️ <b>Mode 0</b> · 0.0° 定点自平衡保持</span>
-              </button>
-              <button id="btnSlot1" class="btn btn-emerald" style="justify-content:flex-start;padding:10px 12px;" onclick="selectSlotMode(1)">
-                <span>🎯 <b>Mode 1</b> · 真实 +120.0° 顺时针定点伺服</span>
-              </button>
-              <button id="btnSlot2" class="btn btn-primary" style="justify-content:flex-start;padding:10px 12px;" onclick="selectSlotMode(2)">
-                <span>🎯 <b>Mode 2</b> · 自定义定点 · 默认 0°</span>
-              </button>
-              <button id="btnSlot3" class="btn" style="justify-content:flex-start;padding:10px 12px;border-color:rgba(168,85,247,0.5);color:#d8b4fe;" onclick="selectSlotMode(3)">
-                <span>🌊 <b>Mode 3</b> · 可设振幅 · 默认 ±25° · 0.2 Hz</span>
-              </button>
-            </div>
-          </div>
-
-          <div class="panel-card">
-            <div class="panel-card-header">
-              <span>📐 通用目标设置</span>
-            </div>
-            <div style="display:flex;flex-direction:column;gap:10px;">
-              <div style="display:flex;justify-content:space-between;align-items:center;">
-                <span style="font-size:12px;color:var(--text-secondary);">轨迹类型</span>
-                <select id="trajModeSel" style="width:160px;" onchange="onTrajModeChange()">
-                  <option value="0">Mode 0 · 自平衡</option>
-                  <option value="1">Mode 1 · 固定真实 +120°</option>
-                  <option value="3" selected>Mode 2 · 自定义定点</option>
-                  <option value="2">Mode 3 · 正弦跟踪</option>
-                </select>
-              </div>
-              <div style="display:flex;justify-content:space-between;align-items:center;">
-                <span id="trajTargetLabel" style="font-size:12px;color:var(--text-secondary);">目标角度 (°)</span>
-                <input type="number" id="trajTargetDeg" value="0" min="-360" max="360" step="0.1" style="width:140px;text-align:right;">
-              </div>
-              <div style="display:none;justify-content:space-between;align-items:center;">
-                <span style="font-size:12px;color:var(--text-secondary);">规划时长 (ms)</span>
-                <input type="number" id="trajDurMs" value="1024" step="100" style="width:140px;text-align:right;">
-              </div>
-              <button class="btn btn-primary" style="width:100%;margin-top:4px;" onclick="sendCustomTraj()">发送模式与目标</button>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <!-- 视图 4: 伺服白盒监控与高级微调 (不使用相关指令时完全隐藏在侧边栏该标签下) -->
-      <div id="view_diag" class="sidebar-view">
-        <div class="sidebar-scroll">
-
-          <!-- 伺服白盒监控数值与 6 位标志 (收纳在此处) -->
-          <div class="panel-card">
-            <div class="panel-card-header">
-              <span>🔬 伺服白盒监控 (DBG)</span>
-              <span id="subDbg" class="panel-card-sub" style="color:var(--accent-orange);">FL=0x00 | TP=00</span>
-            </div>
-            <div class="kv-grid">
-              <div class="kv-box">
-                <span class="kv-label">摆杆零点偏置 Δz</span>
-                <span id="valDbgDz" class="kv-val" style="color:var(--accent-orange)">+00 码</span>
-              </div>
-              <div class="kv-box">
-                <span class="kv-label">转臂角速度 V</span>
-                <span id="valDbgVel" class="kv-val" style="color:var(--accent-blue)">+00 °/s</span>
-              </div>
-            </div>
-            <div class="flag-grid">
-              <div id="flgBox5" class="flag-chip"><span>S曲线推进</span><span>B5</span></div>
-              <div id="flgBox4" class="flag-chip"><span>允许正摩擦</span><span>B4</span></div>
-              <div id="flgBox3" class="flag-chip"><span>顺向滑行</span><span>B3</span></div>
-              <div id="flgBox2" class="flag-chip"><span>静默dα微分</span><span>B2</span></div>
-              <div id="flgBox1" class="flag-chip"><span>🔒合闸自锁</span><span>B1</span></div>
-              <div id="flgBox0" class="flag-chip"><span>✅已到站</span><span>B0</span></div>
-            </div>
-          </div>
-
-          <!-- CMD=0x06 Mode 1 Target Trim -->
-          <div id="card_trim_m1" class="panel-card" style="transition:border-color 0.2s;">
-            <div class="panel-card-header">
-              <span>🎯 Mode 1 靶心微调 (0x06)</span>
-              <span id="phys_TRIM" class="panel-card-sub" style="color:var(--accent-orange);">347 pls (+120.12°)</span>
-            </div>
-            <div style="font-size:11px;color:var(--text-muted);" id="m1TrimEchoLbl">
-              硬件回显: SET=+0 AP=+0 TGT=0347
-            </div>
-            <div style="font-size:10px;color:var(--text-muted);margin-top:2px;">
-              说明：目标为真实 +120°，编码器就近量化为 347 脉冲（120.115°）；微调每脉冲约 0.346°，默认 0。
-            </div>
-            <div class="slider-controls">
-              <button class="btn btn-sm" onclick="sendCharCmd('{')">-5</button>
-              <button class="btn btn-sm" onclick="sendCharCmd('<')">-1</button>
-              <input type="range" id="rng_TRIM" min="-50" max="50" step="1" value="0" oninput="onTrimChange(this.value, false)" onchange="onTrimChange(this.value, true)">
-              <button class="btn btn-sm" onclick="sendCharCmd('>')">+1</button>
-              <button class="btn btn-sm" onclick="sendCharCmd('}')">+5</button>
-              <button class="btn btn-sm" onclick="sendCharCmd('T')">0</button>
-            </div>
-          </div>
-
-          <!-- Mode 2 独立角度补偿 (Offset) -->
-          <div id="card_trim_m2" class="panel-card" style="transition:border-color 0.2s;">
-            <div class="panel-card-header">
-              <span>⚖️ Mode 2 独立角度补偿 (Offset)</span>
-              <span id="diagMode2OffsetEcho" class="panel-card-sub" style="color:var(--accent-blue);">补偿 +0.00°</span>
-            </div>
-            <div style="font-size:11px;color:var(--text-muted);" id="diagMode2EchoLbl">
-              目标: +0.00° · 补偿: +0.00° · 执行参考: +0.00°
-            </div>
-            <div style="font-size:10px;color:var(--text-muted);margin-top:2px;">
-              说明：只偏移控制参考，编码器原点与蓝色理想目标不变。补偿范围 ±30.0°。
-            </div>
-            <div class="slider-controls">
-              <button class="btn btn-sm" onclick="stepMode2Offset(-5)">-5</button>
-              <button class="btn btn-sm" onclick="stepMode2Offset(-1)">-1</button>
-              <button class="btn btn-sm" onclick="stepMode2Offset(-0.2)">-0.2</button>
-              <input type="range" id="rng_diagMode2Offset" min="-30" max="30" step="0.1" value="0" oninput="onMode2OffsetSlider(this.value, false)" onchange="onMode2OffsetSlider(this.value, true)">
-              <button class="btn btn-sm" onclick="stepMode2Offset(0.2)">+0.2</button>
-              <button class="btn btn-sm" onclick="stepMode2Offset(1)">+1</button>
-              <button class="btn btn-sm" onclick="stepMode2Offset(5)">+5</button>
-              <button class="btn btn-sm" onclick="sendMode2Offset(0)">0</button>
-            </div>
-          </div>
-
-          <!-- Mode 3 独立角度补偿 (0x08) -->
-          <div id="card_trim_m3" class="panel-card" style="transition:border-color 0.2s;">
-            <div class="panel-card-header">
-              <span>🌊 Mode 3 独立角度补偿 (0x08)</span>
-              <span id="diagMode3OffsetEcho" class="panel-card-sub" style="color:var(--accent-purple);">补偿 +0.00°</span>
-            </div>
-            <div style="font-size:11px;color:var(--text-muted);" id="diagMode3EchoLbl">
-              正弦旋转中心偏置补偿，硬件平滑渐变，范围 ±30.0°。
-            </div>
-            <div style="font-size:10px;color:var(--text-muted);margin-top:2px;">
-              说明：偏移正弦轨迹旋转中心，保持编码器零点与蓝色波形不变。
-            </div>
-            <div class="slider-controls">
-              <button class="btn btn-sm" onclick="sendMode3OffsetStep(-5)">-5</button>
-              <button class="btn btn-sm" onclick="sendMode3OffsetStep(-1)">-1</button>
-              <button class="btn btn-sm" onclick="sendMode3OffsetStep(-0.2)">-0.2</button>
-              <input type="range" id="rng_diagMode3Offset" min="-30" max="30" step="0.1" value="0" oninput="onMode3OffsetSlider(this.value, false)" onchange="onMode3OffsetSlider(this.value, true)">
-              <button class="btn btn-sm" onclick="sendMode3OffsetStep(0.2)">+0.2</button>
-              <button class="btn btn-sm" onclick="sendMode3OffsetStep(1)">+1</button>
-              <button class="btn btn-sm" onclick="sendMode3OffsetStep(5)">+5</button>
-              <button class="btn btn-sm" onclick="sendMode3Offset(0)">0</button>
-            </div>
-          </div>
-
-          <!-- CMD=0x05 Open-Loop Calibration Bias -->
-          <div class="panel-card">
-            <div class="panel-card-header">
-              <span>⚖️ 开环零点偏置标定 (0x05)</span>
-              <label style="font-size:11px;color:var(--accent-orange);cursor:pointer;display:flex;align-items:center;gap:4px;">
-                <input type="checkbox" id="chkCalEn" onchange="sendCalBias()"> 使能覆盖
-              </label>
-            </div>
-            <div class="slider-controls">
-              <input type="range" id="rng_CAL_BIAS" min="-64" max="64" step="1" value="0" oninput="document.getElementById('num_CAL_BIAS').value=this.value;if(document.getElementById('chkCalEn').checked)sendCalBias()">
-              <input type="number" id="num_CAL_BIAS" class="num-input" min="-128" max="127" value="0" onchange="document.getElementById('rng_CAL_BIAS').value=this.value;sendCalBias()">
-              <button class="btn btn-sm" onclick="sendCalBias()">下发</button>
-            </div>
-          </div>
-
-          <!-- Diagnostic Toggles F/G/H -->
-          <div class="panel-card">
-            <div class="panel-card-header">
-              <span>🧪 诊断开关脉冲 ('F'/'G'/'H')</span>
-            </div>
-            <div style="display:flex;gap:6px;">
-              <button class="btn btn-sm" style="flex:1;" onclick="sendCharCmd('F')">'F' ZeroHold</button>
-              <button class="btn btn-sm" style="flex:1;" onclick="sendCharCmd('G')">'G' Shaping</button>
-              <button class="btn btn-sm" style="flex:1;" onclick="sendCharCmd('H')">'H' Gain</button>
-            </div>
-          </div>
-
-        </div>
-      </div>
-
-    </aside>
-
-    <!-- 3. 中央主舞台 (100% 纯享波形观测，顶部仅保留一行精简示波器工具条) -->
-    <main class="main-stage">
-
-      <!-- 极简一体化示波器顶栏 -->
-      <header class="scope-topbar">
-        <div class="scope-bar-left">
-          <div id="connLed" class="status-led"></div>
-          <button class="btn btn-estop" onclick="sendCharCmd('X')" title="紧急急停 (快捷键: Space / Esc)">🛑 急停</button>
-          <button class="btn btn-sm btn-emerald" onclick="sendCharCmd('1')" title="发送 '1' 合闸起摆">🚀 起摆</button>
-          <button id="btnModeCycle" class="btn btn-sm btn-mode-cycle" onclick="cycleHardwareMode()" title="点击直接切换下一模式">
-            🔄 Mode 0 (0°自平衡)
-          </button>
-        </div>
-
-        <div class="scope-bar-center">
-          <div class="view-mode-group">
-            <button id="vbtn_time" class="view-mode-btn active" onclick="setScopeViewMode('time')">📈 时域波形</button>
-            <button id="vbtn_circle" class="view-mode-btn" onclick="setScopeViewMode('circle')" title="极坐标标准圆视图 (0°正下方 · 顺时针增大)">⭕ 标准圆模式</button>
-            <button id="vbtn_split" class="view-mode-btn" onclick="setScopeViewMode('split')" title="时域波形与标准圆极坐标同显">🌗 双视图同显</button>
-          </div>
-
-          <div id="channelPillsBar" class="channel-pills">
-            <div id="pill_ch1" class="ch-pill active" onclick="toggleChannel(0)">
-              <span class="dot" style="background:#38bdf8;"></span>CH1 θ
-            </div>
-            <div id="pill_ch2" class="ch-pill active" onclick="toggleChannel(1)">
-              <span class="dot" style="background:#fbbf24;"></span>CH2 α
-            </div>
+    <main class="main-grid">
+      <section class="card">
+        <div>
+          <div class="section-title">Actuator &amp; Calibration</div>
+          <div class="cmd-grid">
+            <button id="btnStart" class="btn-start">Start (1)</button>
+            <button id="btnStop" class="btn-stop">E-Stop (E)</button>
+            <button id="btnZero">Zero Arm (Z)</button>
+            <button id="btnCalib">Calib Vertical (C)</button>
           </div>
         </div>
 
-        <div class="scope-bar-right">
-          <select id="scopeSpanSelect" onchange="onSpanChange()" style="padding:3px 6px;font-size:11px;" title="时域波形点数窗口">
-            <option value="200">200点 (~10s)</option>
-            <option value="400" selected>400点 (~20s)</option>
-            <option value="800">800点 (~40s)</option>
-            <option value="1600">1600点 (~80s)</option>
-          </select>
-          <select id="scopeYRangeSelect" onchange="onYRangeChange()" style="padding:3px 6px;font-size:11px;" title="转臂 α 时域 Y 轴量程与自适应速度">
-            <option value="auto_fast" selected>α量程: 快速自适应 (~2.5s)</option>
-            <option value="auto_1s">α量程: 极速自适应 (~1.2s)</option>
-            <option value="auto_full">α量程: 全窗自适应</option>
-            <option value="30">α量程: 固定 ±30°</option>
-            <option value="45">α量程: 固定 ±45°</option>
-            <option value="60">α量程: 固定 ±60°</option>
-            <option value="90">α量程: 固定 ±90°</option>
-            <option value="120">α量程: 固定 ±120°</option>
-            <option value="150">α量程: 固定 ±150°</option>
-            <option value="180">α量程: 固定 ±180°</option>
-          </select>
-          <select id="circleTailSelect" onchange="onCircleTailChange()" style="padding:3px 6px;font-size:11px;display:none;" title="标准圆轨迹消失时长">
-            <option value="15">轨迹 0.8s (极速)</option>
-            <option value="30">轨迹 1.5s (快速)</option>
-            <option value="40" selected>轨迹 2.0s (推荐)</option>
-            <option value="60">轨迹 3.0s (适中)</option>
-            <option value="100">轨迹 5.0s (长效)</option>
-          </select>
-          <button id="btnPauseScope" class="btn btn-sm" onclick="toggleScopePause()">⏸ 暂停</button>
-          <button class="btn btn-sm" onclick="clearScope()">🧹 清屏</button>
-          <span id="boardSyncTop" class="pill-badge warn">等待回读</span>
-          <span id="badgeFsm" class="pill-badge">待机</span>
+        <div class="dial-wrap">
+          <canvas id="dialCanvas" width="240" height="240"></canvas>
+          <div class="dial-hint">Drag amber handle to set arm target (-360° .. +360°)</div>
         </div>
-      </header>
 
-      <!-- 全屏波形画布 -->
-      <div class="canvas-container">
-        <canvas id="scopeCanvas"></canvas>
-      </div>
-
-      <!-- 底部可隐藏串口终端 (默认隐藏) -->
-      <section id="bottomDrawer" class="bottom-drawer hidden">
-        <div class="drawer-tabs">
-          <span style="font-size:11px;font-weight:700;color:var(--text-secondary);">🖥️ 串口实时终端 (TERMINAL)</span>
-          <div style="display:flex;align-items:center;gap:10px;">
-            <label style="font-size:11px;color:var(--text-secondary);cursor:pointer;display:flex;align-items:center;gap:4px;">
-              <input type="checkbox" id="chkAutoScroll" checked> 自动滚屏
-            </label>
-            <button class="btn btn-sm" onclick="clearConsole()">清空</button>
-            <button class="sidebar-collapse-btn" onclick="toggleBottomDrawer()">✕</button>
+        <div>
+          <div class="section-title">Target Arm Angle (deg)</div>
+          <div class="target-row">
+            <input id="targetInput" type="number" min="-360" max="360" step="0.5" value="0" />
+            <button id="btnSetTarget" class="btn-primary">Apply</button>
+          </div>
+          <div style="margin-top:8px;">
+            <input id="targetSlider" type="range" min="-360" max="360" step="0.5" value="0" />
+          </div>
+          <div class="preset-grid" style="margin-top:8px;">
+            <button class="preset-btn" data-deg="0">0°</button>
+            <button class="preset-btn" data-deg="45">+45°</button>
+            <button class="preset-btn" data-deg="-45">-45°</button>
+            <button class="preset-btn" data-deg="90">+90°</button>
+            <button class="preset-btn" data-deg="-90">-90°</button>
+            <button class="preset-btn" data-deg="120">+120°</button>
+            <button class="preset-btn" data-deg="-120">-120°</button>
+            <button class="preset-btn" data-deg="180">+180°</button>
           </div>
         </div>
-        <div id="consoleLog" class="terminal-output"></div>
-        <div class="terminal-input-bar">
-          <input type="text" id="customAsciiInput" placeholder="输入单字符指令 (如 P, U, S, Z, C, M, R, >, <, T, F, G, H) 回车发送..." style="flex:1;" onkeydown="if(event.key==='Enter')sendCustomAscii()">
-          <button class="btn btn-sm btn-primary" onclick="sendCustomAscii()">发送</button>
+
+        <div>
+          <div class="section-title">Live Telemetry</div>
+          <div class="readout-grid">
+            <div class="metric">
+              <div class="label">Pendulum &theta;</div>
+              <div id="valTheta" class="val cyan">--.-°</div>
+            </div>
+            <div class="metric">
+              <div class="label">Arm &alpha;</div>
+              <div id="valAlpha" class="val emerald">--.-°</div>
+            </div>
+            <div class="metric">
+              <div class="label">Target</div>
+              <div id="valTarget" class="val amber">+0.0°</div>
+            </div>
+            <div class="metric">
+              <div class="label">Motor PWM</div>
+              <div id="valPwm" class="val">--</div>
+            </div>
+            <div class="metric">
+              <div class="label">Track Error (&alpha;-Tgt)</div>
+              <div id="valErr" class="val">--.-°</div>
+            </div>
+            <div class="metric">
+              <div class="label">ADC / Zero</div>
+              <div id="valAdc" class="val">---- / ----</div>
+            </div>
+          </div>
         </div>
       </section>
 
+      <section class="card scope-card">
+        <div class="scope-toolbar">
+          <div class="scope-legend">
+            <span><i class="dot" style="background:var(--cyan);"></i>&theta; Pendulum (°)</span>
+            <span><i class="dot" style="background:var(--emerald);"></i>&alpha; Arm (°)</span>
+            <span><i class="dot" style="background:var(--amber);"></i>Target (°)</span>
+            <span><i class="dot" style="background:var(--rose);"></i>PWM ([-14,+14] Lock Zone)</span>
+          </div>
+          <div class="scope-controls">
+            <select id="winSecSelect" title="Waveform Time Window">
+              <option value="2">2s Window</option>
+              <option value="5" selected>5s Window</option>
+              <option value="10">10s Window</option>
+              <option value="15">15s Window</option>
+            </select>
+            <select id="pwmScaleSelect" title="PWM Vertical Scale">
+              <option value="auto" selected>PWM Auto (±60+)</option>
+              <option value="100">PWM ±100</option>
+              <option value="1000">PWM ±1000</option>
+            </select>
+            <button id="btnPause">Pause</button>
+            <button id="btnClear">Clear</button>
+            <button id="btnCsv" class="btn-primary">Export CSV</button>
+          </div>
+        </div>
+
+        <div class="scope-canvas-wrap" id="scopeWrap">
+          <canvas id="scopeCanvas"></canvas>
+        </div>
+      </section>
     </main>
   </div>
 
-  <!-- ================= 底部极简状态栏 ================= -->
-  <footer class="statusbar">
-    <div class="status-left">
-      <span class="status-item" onclick="toggleSidebar()" title="展开/收起左侧边栏 (Ctrl+B)">
-        ☰ 侧边栏 (Ctrl+B)
-      </span>
-      <span class="status-item" onclick="toggleBottomDrawer()" title="展开/收起底部终端 (Ctrl+`)">
-        ⌨ 终端 (<span id="rxCountLbl">0</span>)
-      </span>
-      <span id="statusText" style="color:var(--text-secondary);">就绪 · 点击左侧图标切换「连接 / 调参 / 轨迹 / 白盒」，再次点击可收起侧栏全屏看波形</span>
-    </div>
-    <div class="status-right">
-      <span id="badgeLock" class="status-item">伺服: 待命</span>
-      <span id="badgeCalib" class="status-item">零位: 未知</span>
-      <span id="badgeLimit" class="status-item">限位: 正常</span>
-      <span id="fpsText" style="font-family:Consolas,monospace;">0.0 Hz</span>
-    </div>
-  </footer>
+  <script>
+    (() => {
+      "use strict";
 
-<script>
-// =============================================================================
-// 1. 预设与全局状态
-// =============================================================================
-const PRESETS = {
-  solidified:  { K1: -16500, K2: -1020, K3: -600, K4_min: -4800, K4_max: -3200, KICK: 857222, ZERO: 3196 },
-  mode1_servo: { K1: -16500, K2: -1020, K3: -600, K4_min: -2200, K4_max: -2800, KICK: 857222, ZERO: 3196 },
-  stiff:       { K1: -18000, K2: -1100, K3: -1200, K4_min: -5200, K4_max: -3400, KICK: 857222, ZERO: 3196 }
-};
+      const MAX_SAMPLES = 16000;
+      const STICTION_LIM = 14;
+      const RING = {
+        t: new Float64Array(MAX_SAMPLES),
+        th: new Float32Array(MAX_SAMPLES),
+        al: new Float32Array(MAX_SAMPLES),
+        tg: new Float32Array(MAX_SAMPLES),
+        pwm: new Int16Array(MAX_SAMPLES),
+        count: 0,
+        head: 0,
+      };
 
-const HW_MODES = [
-  { slot: 0, name: 'Mode 0 (0°自平衡)',     modeSel: 0, targetDeg: 0.0,   durMs: 1000 },
-  { slot: 1, name: 'Mode 1 (真实 +120°)', modeSel: 1, targetDeg: 120.0, durMs: 1024 },
-  { slot: 2, name: 'Mode 2 (自定义定点)',  modeSel: 3, targetDeg: 0.0,   durMs: 1024 },
-  { slot: 3, name: 'Mode 3 (可调振幅正弦)', modeSel: 2, targetDeg: 25.0, durMs: 5000 }
-];
+      let appState = {
+        connected: false,
+        latest: null,
+        sampleHz: 0,
+        crcErrors: 0,
+        droppedPackets: 0,
+        commandedTargetDeg: 0,
+        paused: false,
+        winSec: 5,
+        pwmScale: "auto",
+        draggingDial: false,
+        lastDragSentMs: 0,
+      };
 
-let currentModeSlot = null;
-let trajectoryBusy = false;
-let circleGeometry = null;
-let mode3Drag = null;
-let mode3Preview = null;
-let mode3Queued = null;
-let mode3Sending = false;
-let mode3RequestPromise = Promise.resolve();
-let mode3SendTimer = null;
-let mode3LastSend = 0;
-let mode3QueueGeneration = 0;
-let mode1AppliedTrim = 0;
-let boardSnapshot = null;
-let lastBoardAt = 0;
-let boardPending = false;
-let lastCommandAt = 0;
-let paramsDirty = false;
-let currentParams = Object.assign({}, PRESETS.solidified);
-let isConnected = false;
-let scopePaused = false;
-let maxPoints = 400;
-let circleTailPoints = 40; // 标准圆轨迹拖尾点数 (默认 40 点 / ~2.0 秒快速消失)
-let rxTotalCount = 0;
-let rxRateCounter = 0;
-let lastRateTs = performance.now();
+      const el = {
+        portSelect: document.getElementById("portSelect"),
+        baudSelect: document.getElementById("baudSelect"),
+        btnRefreshPorts: document.getElementById("btnRefreshPorts"),
+        btnConnect: document.getElementById("btnConnect"),
+        badgeLink: document.getElementById("badgeLink"),
+        badgeFsm: document.getElementById("badgeFsm"),
+        badgeMotor: document.getElementById("badgeMotor"),
+        badgeCalib: document.getElementById("badgeCalib"),
+        badgeLock: document.getElementById("badgeLock"),
+        badgeLimit: document.getElementById("badgeLimit"),
+        btnStart: document.getElementById("btnStart"),
+        btnStop: document.getElementById("btnStop"),
+        btnZero: document.getElementById("btnZero"),
+        btnCalib: document.getElementById("btnCalib"),
+        dialCanvas: document.getElementById("dialCanvas"),
+        targetInput: document.getElementById("targetInput"),
+        targetSlider: document.getElementById("targetSlider"),
+        btnSetTarget: document.getElementById("btnSetTarget"),
+        valTheta: document.getElementById("valTheta"),
+        valAlpha: document.getElementById("valAlpha"),
+        valTarget: document.getElementById("valTarget"),
+        valPwm: document.getElementById("valPwm"),
+        valErr: document.getElementById("valErr"),
+        valAdc: document.getElementById("valAdc"),
+        winSecSelect: document.getElementById("winSecSelect"),
+        pwmScaleSelect: document.getElementById("pwmScaleSelect"),
+        btnPause: document.getElementById("btnPause"),
+        btnClear: document.getElementById("btnClear"),
+        btnCsv: document.getElementById("btnCsv"),
+        scopeWrap: document.getElementById("scopeWrap"),
+        scopeCanvas: document.getElementById("scopeCanvas"),
+      };
 
-let activeSidebarTab = 'device';
-let sidebarCollapsed = false;
-let scopeViewMode = 'time';
-let channelVisible = [true, true];
-
-let activeTraj = {
-  mode: null,
-  targetDeg: 0.0,
-  startDeg: 0.0,
-  durationMs: 1024,
-  startTime: 0
-};
-let latestAlphaDeg = 0.0;
-let latestRawAdc = 3196;
-
-let scopeData = [];
-let hoverMouseX = null;
-let hoverMouseY = null;
-let liveSyncTimer = null;
-
-// =============================================================================
-// 2. VS Code 侧边栏与视图切换
-// =============================================================================
-const SIDEBAR_TITLES = {
-  device: '设备连接与硬件控制',
-  tuning: '核心在线调参 (LQR & ZERO)',
-  traj:   '轨迹与模式发生器 (CMD=0x04)',
-  diag:   '伺服白盒监控与微调 (DBG/0x05/0x06)'
-};
-
-function switchSidebarTab(tabName) {
-  if (activeSidebarTab === tabName && !sidebarCollapsed) {
-    toggleSidebar();
-    return;
-  }
-  activeSidebarTab = tabName;
-  if (sidebarCollapsed) {
-    sidebarCollapsed = false;
-    document.getElementById('leftSidebar').classList.remove('collapsed');
-  }
-  ['device', 'tuning', 'traj', 'diag'].forEach((t) => {
-    document.getElementById(`actBtn_${t}`).classList.toggle('active', t === tabName);
-    document.getElementById(`view_${t}`).classList.toggle('active', t === tabName);
-  });
-  document.getElementById('sidebarTitle').textContent = SIDEBAR_TITLES[tabName] || '';
-  setTimeout(() => resizeCanvas(), 210);
-}
-
-function toggleSidebar() {
-  sidebarCollapsed = !sidebarCollapsed;
-  document.getElementById('leftSidebar').classList.toggle('collapsed', sidebarCollapsed);
-  ['device', 'tuning', 'traj', 'diag'].forEach((t) => {
-    document.getElementById(`actBtn_${t}`).classList.toggle('active', !sidebarCollapsed && t === activeSidebarTab);
-  });
-  setTimeout(() => resizeCanvas(), 210);
-}
-
-function toggleBottomDrawer() {
-  const drawer = document.getElementById('bottomDrawer');
-  const hidden = drawer.classList.toggle('hidden');
-  document.getElementById('actBtn_terminal').classList.toggle('active', !hidden);
-  setTimeout(() => resizeCanvas(), 50);
-}
-
-function setScopeViewMode(mode) {
-  scopeViewMode = mode;
-  ['time', 'circle', 'split'].forEach((m) => {
-    document.getElementById(`vbtn_${m}`).classList.toggle('active', m === mode);
-  });
-  document.getElementById('channelPillsBar').style.display = (mode === 'circle') ? 'none' : 'flex';
-  const spanSel = document.getElementById('scopeSpanSelect');
-  const yRangeSel = document.getElementById('scopeYRangeSelect');
-  const tailSel = document.getElementById('circleTailSelect');
-  if (spanSel && tailSel) {
-    spanSel.style.display = (mode === 'circle') ? 'none' : 'inline-block';
-    if (yRangeSel) yRangeSel.style.display = (mode === 'circle') ? 'none' : 'inline-block';
-    tailSel.style.display = (mode === 'time') ? 'none' : 'inline-block';
-  }
-  requestScopeRedraw();
-}
-
-function toggleChannel(idx) {
-  const activeCount = channelVisible.filter(Boolean).length;
-  if (channelVisible[idx] && activeCount <= 1) return;
-  channelVisible[idx] = !channelVisible[idx];
-  document.getElementById(`pill_ch${idx + 1}`).classList.toggle('active', channelVisible[idx]);
-  requestScopeRedraw();
-}
-
-// =============================================================================
-// 3. 模式轮换 (直接显示当前模式，点击即切换)
-// =============================================================================
-function formatDegrees(value, places = 2) {
-  return Number.isFinite(value) ? `${value >= 0 ? '+' : ''}${value.toFixed(places)}°` : '待指定';
-}
-
-function applyTrajectoryState(state) {
-  // A new source, amplitude or tracking phase starts a fresh fitting window.
-  // Board start_time is a receive timestamp and changes on every STATE frame.
-  const fitKey = state ? [state.slot, state.source_mode, state.source,
-    state.phase === 'tracking', state.amplitude_deg,
-    state.source === 'host' ? state.start_time : 'board'].join('|') : '';
-  if (fitKey !== autoFitContextKey) {
-    autoFitContextKey = fitKey;
-    resetAutoDelaySamples();
-  }
-  if (!state || state.slot !== 3) cancelMode3Drag();
-  currentModeSlot = state ? state.slot : null;
-  const known = state && HW_MODES[state.slot];
-  const suffix = known && (state.slot === 2 || state.slot === 3) ? ' · ' + (state.slot === 3 ? '±' + Math.abs(state.amplitude_deg ?? state.target_deg).toFixed(2) + '°' : formatDegrees(state.target_deg)) : '';
-  const label = known ? HW_MODES[state.slot].name + suffix : '模式待指定';
-  document.getElementById('btnModeCycle').textContent = known ? `🔄 Mode ${state.slot}${suffix}` : '🔄 模式待指定';
-  document.getElementById('btnModeSidebar').textContent = `🔄 板卡: ${label} · 点击切换`;
-  document.getElementById('activeModeTag').textContent = known ? `板卡 Mode ${state.slot}` : '尚未指定';
-  [0, 1, 2, 3].forEach(slot => {
-    const btn = document.getElementById(`btnSlot${slot}`);
-    if (btn) {
-      if (known && state.slot === slot) {
-        btn.style.outline = '2px solid var(--accent, #38bdf8)';
-        btn.style.outlineOffset = '1px';
-      } else {
-        btn.style.outline = 'none';
+      function pushSample(s) {
+        const idx = RING.head;
+        RING.t[idx] = s.uptime_ms / 1000.0;
+        RING.th[idx] = s.theta_deg;
+        RING.al[idx] = s.alpha_deg;
+        RING.tg[idx] = s.target_deg;
+        RING.pwm[idx] = s.pwm_duty;
+        RING.head = (idx + 1) % MAX_SAMPLES;
+        if (RING.count < MAX_SAMPLES) {
+          RING.count += 1;
+        }
       }
-    }
-  });
-  document.getElementById('btnSw2').textContent = !known ? '📐 SW2 / Z · 依模式执行' : state.slot === 2 ? '📐 SW2 / Z · 目标 +5°' : state.slot === 3 ? '📐 SW2 / Z · 振幅 +5°' : '📐 SW2 / Z · 编码器归零';
-  document.getElementById('btnMode2Step').disabled = !known || state.slot !== 2 || trajectoryBusy;
-  document.getElementById('mode2SentTarget').textContent = known && state.slot === 2 ? `板卡当前目标：${formatDegrees(state.target_deg)}` : 'Mode 2 未激活 · 发送目标后切入';
-  document.getElementById('mode3SentAmplitude').textContent = known && state.slot === 3 ? `板卡当前振幅：±${Math.abs(state.amplitude_deg ?? state.target_deg).toFixed(2)}° · ${({stopped:'已停机',protected:'保护停机',balancing:'起摆／等待平衡',returning:'回零／等待接入',ramping:'起振展开',tracking:'跟踪中 · 0.2 Hz',manual:'手动轨迹／保持'})[state.phase] || '等待状态'}` : 'Mode 3 未激活 · 发送振幅后切入';
-  activeTraj = {
-    mode: known ? state.mode_sel : null,
-    targetDeg: known ? (state.slot === 2 ? (state.mode2_target_deg ?? state.target_deg) : state.target_deg) : 0,
-    offsetDeg: known ? (state.slot === 2 ? (state.mode2_offset_deg ?? 0) : (state.offset_deg ?? 0)) : 0,
-    amplitudeDeg: known ? state.amplitude_deg : 25,
-    sourceMode: known ? state.source_mode : null,
-    source: known ? state.source : null,
-    phase: known ? state.phase : null,
-    effectiveTargetDeg: known ? state.effective_target_deg : NaN,
-    reference: known ? state.reference : null,
-    startDeg: latestAlphaDeg,
-    durationMs: known ? state.duration_ms : 1024,
-    startTime: known ? state.start_time * 1000 : 0
-  };
-  if (known && !boardPending && document.getElementById('trajModeSel').dataset.dirty !== '1') {
-    document.getElementById('trajModeSel').value = String(state.slot === 2 ? 3 : state.mode_sel);
-    const targetInput = document.getElementById('trajTargetDeg');
-    if (document.activeElement !== targetInput && targetInput.dataset.dirty !== '1') targetInput.value = (state.slot === 3 ? (state.amplitude_deg ?? state.target_deg) : state.target_deg).toFixed(2);
-    document.getElementById('trajTargetDeg').disabled = state.slot !== 2 && state.slot !== 3;
-    document.getElementById('trajTargetLabel').textContent = state.slot === 3 ? '振幅（真实角度 °）' : '目标角度 (°)';
-    targetInput.min = state.slot === 3 ? '0' : '-360';
-  }
-  if (known && state.slot === 2) {
-    const m2Tgt = Number.isFinite(state.mode2_target_deg) ? state.mode2_target_deg : (state.target_deg ?? 0);
-    const m2Off = Number.isFinite(state.mode2_offset_deg) ? state.mode2_offset_deg : 0;
-    const m2Eff = Number.isFinite(state.effective_target_deg) ? state.effective_target_deg : (m2Tgt + m2Off);
 
-    const mode2Input = document.getElementById('mode2TargetDeg');
-    if (!boardPending && mode2Input && document.activeElement !== mode2Input && mode2Input.dataset.dirty !== '1') mode2Input.value = m2Tgt.toFixed(2);
-    const rngM2Tgt = document.getElementById('rng_mode2Target');
-    if (rngM2Tgt && document.activeElement !== rngM2Tgt) rngM2Tgt.value = m2Tgt;
-
-    const rngM2Off = document.getElementById('rng_mode2Offset');
-    if (rngM2Off && document.activeElement !== rngM2Off) rngM2Off.value = m2Off;
-    const rngDiagM2Off = document.getElementById('rng_diagMode2Offset');
-    if (rngDiagM2Off && document.activeElement !== rngDiagM2Off) rngDiagM2Off.value = m2Off;
-
-    const m2Echo = document.getElementById('mode2OffsetEcho');
-    if (m2Echo) m2Echo.textContent = `${m2Off >= 0 ? '+' : ''}${m2Off.toFixed(2)}°`;
-    const diagM2Echo = document.getElementById('diagMode2OffsetEcho');
-    if (diagM2Echo) diagM2Echo.textContent = `补偿 ${m2Off >= 0 ? '+' : ''}${m2Off.toFixed(2)}°`;
-    const diagM2Lbl = document.getElementById('diagMode2EchoLbl');
-    if (diagM2Lbl) diagM2Lbl.textContent = `目标: ${formatDegrees(m2Tgt)} · 补偿: ${formatDegrees(m2Off)} · 执行参考: ${formatDegrees(m2Eff)}`;
-
-    const subM2 = document.getElementById('subMode2Info');
-    if (subM2) subM2.textContent = `目标 ${formatDegrees(m2Tgt)} · 补偿 ${formatDegrees(m2Off)}`;
-    const m2Sent = document.getElementById('mode2SentTarget');
-    if (m2Sent) m2Sent.textContent = `目标: ${formatDegrees(m2Tgt)} · 补偿: ${formatDegrees(m2Off)} · 执行参考: ${formatDegrees(m2Eff)}`;
-  }
-  if (known && state.slot === 3) {
-    const m3Amp = Math.abs(state.amplitude_deg ?? state.target_deg ?? 25);
-    const m3Off = Number.isFinite(state.offset_deg) ? state.offset_deg : 0;
-    const amplitudeInput = document.getElementById('mode3AmplitudeDeg');
-    if (!boardPending && amplitudeInput && document.activeElement !== amplitudeInput && amplitudeInput.dataset.dirty !== '1') amplitudeInput.value = m3Amp.toFixed(2);
-    const rngM3Amp = document.getElementById('rng_mode3Amp');
-    if (rngM3Amp && document.activeElement !== rngM3Amp) rngM3Amp.value = m3Amp;
-    const rngM3Off = document.getElementById('rng_mode3Offset');
-    if (rngM3Off && document.activeElement !== rngM3Off) rngM3Off.value = m3Off;
-    const rngDiagM3Off = document.getElementById('rng_diagMode3Offset');
-    if (rngDiagM3Off && document.activeElement !== rngDiagM3Off) rngDiagM3Off.value = m3Off;
-    const m3OffEcho = document.getElementById('mode3OffsetEcho');
-    if (m3OffEcho) m3OffEcho.textContent = `${m3Off >= 0 ? '+' : ''}${m3Off.toFixed(2)}°`;
-    const diagM3OffEcho = document.getElementById('diagMode3OffsetEcho');
-    if (diagM3OffEcho) diagM3OffEcho.textContent = `补偿 ${m3Off >= 0 ? '+' : ''}${m3Off.toFixed(2)}°`;
-
-    for (const [id, value] of [['mode3LiveDeg', state.live_target_deg]]) {
-      const input = document.getElementById(id);
-      if (!mode3Drag && input && document.activeElement !== input && input.dataset.dirty !== '1' && Number.isFinite(value)) input.value = value.toFixed(2);
-      if (input && !boardPending && Math.abs(input.valueAsNumber - value) < .01) input.dataset.dirty = '0';
-    }
-    document.getElementById('mode3LiveReadback').textContent =
-      `板卡：${state.source_mode === 'manual' ? (state.return_pending ? '目标排队，等待回零 ' : '手动／保持 ') + formatDegrees(state.live_target_deg) : '自动正弦'} · 补偿 ${formatDegrees(state.offset_deg)}`;
-    if (mode3Preview !== null && !mode3Drag && !mode3Sending && mode3Queued === null && state.source_mode === 'manual' && Math.abs(state.live_target_deg - mode3Preview) < .01) mode3Preview = null;
-  }
-
-  // 高亮当前运行模式的微调卡片
-  const currSlot = state ? state.slot : null;
-  ['m1', 'm2', 'm3'].forEach(m => {
-    const card = document.getElementById(`card_trim_${m}`);
-    if (card) {
-      const match = currSlot !== null && ((m === 'm1' && currSlot === 1) || (m === 'm2' && currSlot === 2) || (m === 'm3' && currSlot === 3));
-      card.style.borderColor = match ? (m === 'm1' ? 'rgba(16,185,129,0.7)' : (m === 'm2' ? 'rgba(56,189,248,0.7)' : 'rgba(168,85,247,0.7)')) : 'var(--border-subtle)';
-      card.style.boxShadow = match ? '0 0 12px rgba(56,189,248,0.15)' : 'none';
-    }
-  });
-  resizeCanvas();
-}
-
-function updateSyncBadge() {
-  const age = lastBoardAt ? Date.now() / 1000 - lastBoardAt : Infinity;
-  const el = document.getElementById('boardSyncBadge');
-  const fresh = isConnected && age < 1.2;
-  const commandTimeout = boardPending && lastCommandAt && Date.now() / 1000 - lastCommandAt > 1.2;
-  el.textContent = !isConnected ? '未连接' : !lastBoardAt ? '等待完整状态' : !fresh ? '回读超时' : commandTimeout ? '指令回读超时' : boardPending ? '等待指令回读' : '已同步';
-  el.className = `pill-badge ${fresh && !boardPending ? 'ok' : 'warn'}`;
-  document.getElementById('boardSyncTop').textContent = el.textContent;
-  document.getElementById('boardSyncTop').className = el.className;
-  document.getElementById('paramSourceLabel').textContent = paramsDirty ? '输入草稿 · 尚未下发' : boardPending ? '已发送 · 等待板卡回读' : fresh ? '板卡当前配置 · 实际增益见状态同步' : '等待板卡配置回读';
-  document.getElementById('btnMode2Step').disabled = currentModeSlot !== 2 || !fresh || trajectoryBusy;
-  document.getElementById('btnMode3Step').disabled = currentModeSlot !== 3 || !fresh || trajectoryBusy;
-  document.querySelectorAll('.m3-live').forEach(button => { button.disabled = !mode3CanControl() || trajectoryBusy; });
-  if (!fresh && lastBoardAt) document.getElementById('activeModeTag').textContent = '状态已过期';
-}
-
-function onBoardState(message) {
-  const b = message.board;
-  if (!b) return;
-  const reset = boardSnapshot && (b.reboot_detected || b.zero_epoch !== boardSnapshot.zero_epoch);
-  boardSnapshot = b;
-  lastBoardAt = b.received_at;
-  boardPending = !!message.pending;
-  lastCommandAt = message.pending_since || 0;
-  if (reset) clearScope();
-  if (!paramsDirty) {
-    currentParams = Object.assign({}, message.params);
-    updateAllParamUI();
-  }
-  updateM1TrimUI(message.trim);
-  applyTrajectoryState(message.trajectory);
-  const flags = b.flags;
-  const onoff = bit => flags & (1 << bit) ? '开' : '关';
-  const mode2Input = document.getElementById('mode2TargetDeg');
-  if (!boardPending && b.mode === 2 && Math.abs(mode2Input.valueAsNumber - message.trajectory.target_deg) < 0.01) mode2Input.dataset.dirty = '0';
-  const amplitudeInput = document.getElementById('mode3AmplitudeDeg');
-  if (!boardPending && b.mode === 3 && Math.abs(amplitudeInput.valueAsNumber - (message.trajectory.amplitude_deg ?? message.trajectory.target_deg)) < 0.01) amplitudeInput.dataset.dirty = '0';
-  const calBox = document.getElementById('chkCalEn');
-  const calNumber = document.getElementById('num_CAL_BIAS');
-  const calRange = document.getElementById('rng_CAL_BIAS');
-  if (document.activeElement !== calBox) calBox.checked = !!(flags & 16);
-  if (document.activeElement !== calNumber && document.activeElement !== calRange) {
-    calNumber.value = b.cal_bias; calRange.value = b.cal_bias;
-  }
-  document.getElementById('boardStateSummary').textContent =
-    `Mode ${b.mode} · ${b.mode === 3 ? '振幅 ±' + Math.abs(message.trajectory.amplitude_deg ?? message.trajectory.target_deg).toFixed(2) + '°' : '目标 ' + formatDegrees(message.trajectory.target_deg)} · ${flags & 1 ? '电机使能' : '电机停机'}\n` +
-    `板卡闭环参考 ${formatDegrees(message.trajectory.reference?.control_position_deg ?? message.trajectory.effective_target_deg)}\n` +
-    `配置零点 ${b.zero_config} / 有效零点 ${b.zero_effective}\n` +
-    `实际增益 K1 ${b.active_k1} / K2 ${b.active_k2} / K3 ${b.active_k3} / K4 ${b.active_k4}\n` +
-    `前馈 ${onoff(3)} · 标定覆盖 ${onoff(4)} · F ${onoff(5)} / G ${onoff(6)} / H ${onoff(7)}\n` +
-    `版本 ${b.version} · 序号 ${b.sequence} · 板卡运行 ${(b.uptime_ms / 1000).toFixed(1)} 秒`;
-  document.getElementById('boardStateSummary').style.whiteSpace = 'pre-line';
-  document.getElementById('boardStateDetails').textContent = JSON.stringify(b, null, 2);
-  updateSyncBadge();
-}
-
-async function cycleHardwareMode() {
-  await selectSlotMode(currentModeSlot === null ? 0 : (currentModeSlot + 1) % 4);
-}
-
-async function selectSlotMode(slotIdx) {
-  if (slotIdx === 2) {
-    const input = document.getElementById('mode2TargetDeg');
-    const val = (input && Number.isFinite(input.valueAsNumber)) ? input.valueAsNumber : 0.0;
-    await sendMode2Target(val);
-    return;
-  }
-  const m = HW_MODES[slotIdx];
-  if (m) await submitTrajectory(m.modeSel, slotIdx === 3 ? document.getElementById('mode3AmplitudeDeg').valueAsNumber : m.targetDeg, m.durMs);
-}
-
-async function submitTrajectory(modeSel, targetDeg, durationMs = 1024) {
-  if (modeSel === 3) {
-    await sendMode2Target(targetDeg);
-    return;
-  }
-  if (trajectoryBusy) return;
-  if (!Number.isFinite(targetDeg) || targetDeg < -360 || targetDeg > 360) {
-    setStatus('请输入 -360°～360° 之间的有效目标角度');
-    return;
-  }
-  cancelMode3Drag();
-  trajectoryBusy = true;
-  document.getElementById('btnMode2Send').disabled = true;
-  document.getElementById('btnMode2Step').disabled = true;
-  document.getElementById('btnMode3Send').disabled = true;
-  document.getElementById('btnMode3Step').disabled = true;
-  try {
-    await mode3RequestPromise.catch(() => {});
-    const res = await fetch('/api/traj', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ target_deg: targetDeg, duration_ms: durationMs, mode_sel: modeSel, ff: modeSel !== 3 })
-    });
-    const data = await res.json();
-    if (data.ok) {
-      if (data.trajectory) applyTrajectoryState(data.trajectory);
-      boardPending = true;
-      lastCommandAt = Date.now() / 1000;
-      updateSyncBadge();
-    }
-    setStatus(data.msg || '目标发送失败');
-    return !!data.ok;
-  } catch (err) {
-    setStatus(`目标发送失败：${err.message}`);
-  } finally {
-    trajectoryBusy = false;
-    document.getElementById('btnMode2Send').disabled = false;
-    document.getElementById('btnMode2Step').disabled = currentModeSlot !== 2;
-    document.getElementById('btnMode3Send').disabled = false;
-    updateSyncBadge();
-  }
-}
-
-async function sendMode2Target(preset) {
-  const input = document.getElementById('mode2TargetDeg');
-  const value = preset === undefined ? input.valueAsNumber : preset;
-  if (!Number.isFinite(value) || value < -360 || value > 360) {
-    setStatus('请输入 -360°～360° 的有效目标角度');
-    return;
-  }
-  try {
-    const res = await fetch('/api/mode2/target', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ target_deg: value })
-    });
-    const data = await res.json();
-    if (data.ok) {
-      input.value = value.toFixed(2);
-      input.dataset.dirty = '0';
-      if (data.trajectory) applyTrajectoryState(data.trajectory);
-      boardPending = true;
-      lastCommandAt = Date.now() / 1000;
-    }
-    if (data.msg) setStatus(data.msg);
-    updateSyncBadge();
-  } catch (err) {
-    setStatus('Mode 2 目标发送失败：' + err.message);
-  }
-}
-
-function stepMode2Target(delta) {
-  const input = document.getElementById('mode2TargetDeg');
-  const current = Number.isFinite(input.valueAsNumber) ? input.valueAsNumber : 0;
-  const next = Math.max(-360, Math.min(360, Math.round((current + delta) * 10) / 10));
-  sendMode2Target(next);
-}
-
-let mode2TargetDebounce = null;
-function onMode2TargetSlider(val, sendNow) {
-  const v = Math.max(-360, Math.min(360, parseFloat(val) || 0));
-  const input = document.getElementById('mode2TargetDeg');
-  if (input) input.value = v.toFixed(2);
-  clearTimeout(mode2TargetDebounce);
-  if (sendNow) {
-    sendMode2Target(v);
-  } else {
-    mode2TargetDebounce = setTimeout(() => sendMode2Target(v), 80);
-  }
-}
-
-async function sendMode2Offset(preset) {
-  let value;
-  if (preset !== undefined) {
-    value = preset;
-  } else {
-    const slider = document.getElementById('rng_mode2Offset') || document.getElementById('rng_diagMode2Offset');
-    value = slider ? parseFloat(slider.value) : 0;
-  }
-  if (!Number.isFinite(value) || Math.abs(value) > 30) {
-    setStatus('Mode 2 补偿须在 ±30.0° 范围内');
-    return;
-  }
-  try {
-    const res = await fetch('/api/mode2/offset', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ offset_deg: value })
-    });
-    const data = await res.json();
-    if (data.ok) {
-      if (data.trajectory) applyTrajectoryState(data.trajectory);
-      boardPending = true;
-      lastCommandAt = Date.now() / 1000;
-    }
-    if (data.msg) setStatus(data.msg);
-    updateSyncBadge();
-  } catch (err) {
-    setStatus('Mode 2 补偿发送失败：' + err.message);
-  }
-}
-
-function stepMode2Offset(delta) {
-  const slider = document.getElementById('rng_mode2Offset') || document.getElementById('rng_diagMode2Offset');
-  const current = slider ? parseFloat(slider.value) : 0;
-  const next = Math.max(-30, Math.min(30, Math.round((current + delta) * 10) / 10));
-  sendMode2Offset(next);
-}
-
-let mode2OffsetDebounce = null;
-function onMode2OffsetSlider(val, sendNow) {
-  const v = Math.max(-30, Math.min(30, parseFloat(val) || 0));
-  const echo = document.getElementById('mode2OffsetEcho');
-  if (echo) echo.textContent = `${v >= 0 ? '+' : ''}${v.toFixed(2)}°`;
-  const diagEcho = document.getElementById('diagMode2OffsetEcho');
-  if (diagEcho) diagEcho.textContent = `补偿 ${v >= 0 ? '+' : ''}${v.toFixed(2)}°`;
-  clearTimeout(mode2OffsetDebounce);
-  if (sendNow) {
-    sendMode2Offset(v);
-  } else {
-    mode2OffsetDebounce = setTimeout(() => sendMode2Offset(v), 80);
-  }
-}
-
-async function sendMode3Amplitude() {
-  const input = document.getElementById('mode3AmplitudeDeg');
-  if (!Number.isFinite(input.valueAsNumber) || input.valueAsNumber < 0 || input.valueAsNumber > 360) {
-    setStatus('请输入 0°～360° 的正弦振幅');
-    return;
-  }
-  const ok = await submitTrajectory(2, input.valueAsNumber, 5000);
-  if (ok) {
-    input.dataset.dirty = '0';
-  }
-}
-
-function stepMode3Amp(delta) {
-  const input = document.getElementById('mode3AmplitudeDeg');
-  const current = Number.isFinite(input.valueAsNumber) ? input.valueAsNumber : 25;
-  const next = Math.max(0, Math.min(360, Math.round((current + delta) * 10) / 10));
-  input.value = next.toFixed(2);
-  sendMode3Amplitude();
-}
-
-let mode3AmpDebounce = null;
-function onMode3AmpSlider(val, sendNow) {
-  const v = Math.max(0, Math.min(360, parseFloat(val) || 0));
-  const input = document.getElementById('mode3AmplitudeDeg');
-  if (input) input.value = v.toFixed(2);
-  clearTimeout(mode3AmpDebounce);
-  if (sendNow) {
-    sendMode3Amplitude();
-  } else {
-    mode3AmpDebounce = setTimeout(() => sendMode3Amplitude(), 80);
-  }
-}
-
-function mode3CanControl() {
-  return isConnected && currentModeSlot === 3;
-}
-
-function cancelMode3Drag() {
-  mode3QueueGeneration++;
-  mode3Queued = null;
-  mode3Preview = null;
-  clearTimeout(mode3SendTimer);
-  mode3SendTimer = null;
-  if (mode3Drag && scopeCanvas?.hasPointerCapture(mode3Drag.id)) scopeCanvas.releasePointerCapture(mode3Drag.id);
-  mode3Drag = null;
-}
-
-async function sendMode3Offset(preset) {
-  let value;
-  if (preset !== undefined) {
-    value = preset;
-  } else {
-    const slider = document.getElementById('rng_mode3Offset') || document.getElementById('rng_diagMode3Offset');
-    value = slider ? parseFloat(slider.value) : 0;
-  }
-  if (!mode3CanControl() || !Number.isFinite(value) || Math.abs(value) > 30) {
-    setStatus('请在已切入的 Mode 3 输入 ±30° 范围内补偿');
-    return;
-  }
-  try {
-    const data = await (await fetch('/api/mode3/offset', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ offset_deg: value })
-    })).json();
-    if (data.ok) {
-      boardPending = true;
-      lastCommandAt = Date.now() / 1000;
-    }
-    setStatus(data.msg);
-    updateSyncBadge();
-  } catch (err) {
-    setStatus('补偿发送失败：' + err.message);
-  }
-}
-
-function sendMode3OffsetStep(delta) {
-  const slider = document.getElementById('rng_mode3Offset') || document.getElementById('rng_diagMode3Offset');
-  const value = slider ? parseFloat(slider.value) : 0;
-  const current = Number.isFinite(value) ? value : 0;
-  const next = Math.max(-30, Math.min(30, Math.round((current + delta) * 10) / 10));
-  onMode3OffsetSlider(next, true);
-}
-
-let mode3OffsetDebounce = null;
-function onMode3OffsetSlider(val, sendNow) {
-  const v = Math.max(-30, Math.min(30, parseFloat(val) || 0));
-  const echo = document.getElementById('mode3OffsetEcho');
-  if (echo) echo.textContent = `${v >= 0 ? '+' : ''}${v.toFixed(2)}°`;
-  const diagEcho = document.getElementById('diagMode3OffsetEcho');
-  if (diagEcho) diagEcho.textContent = `补偿 ${v >= 0 ? '+' : ''}${v.toFixed(2)}°`;
-  for (const id of ['rng_mode3Offset', 'rng_diagMode3Offset']) {
-    const slider = document.getElementById(id);
-    if (slider) slider.value = v;
-  }
-  clearTimeout(mode3OffsetDebounce);
-  if (sendNow) {
-    sendMode3Offset(v);
-  } else {
-    mode3OffsetDebounce = setTimeout(() => sendMode3Offset(v), 80);
-  }
-}
-
-function sendMode3Live() {
-  const value = document.getElementById('mode3LiveDeg').valueAsNumber;
-  if (!mode3CanControl() || !Number.isFinite(value) || Math.abs(value) > 360) {
-    setStatus('请在已同步的 Mode 3 输入 ±360° 范围内目标');
-    return;
-  }
-  mode3Preview = value;
-  mode3Queued = value;
-  flushMode3Target();
-}
-
-async function flushMode3Target() {
-  if (mode3Sending || mode3Queued === null) return;
-  if (!mode3CanControl() || trajectoryBusy) { cancelMode3Drag(); return; }
-  const wait = 100 - (performance.now() - mode3LastSend);
-  if (wait > 0) { clearTimeout(mode3SendTimer); mode3SendTimer = setTimeout(flushMode3Target, wait); return; }
-  const target = mode3Queued;
-  const generation = mode3QueueGeneration;
-  mode3Queued = null;
-  mode3Sending = true;
-  mode3LastSend = performance.now();
-  try {
-    mode3RequestPromise = fetch('/api/mode3/live', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({target_deg:target})}).then(response => response.json());
-    const data = await mode3RequestPromise;
-    if (generation !== mode3QueueGeneration) return;
-    if (data.ok) { boardPending = true; lastCommandAt = Date.now()/1000; document.getElementById('mode3LiveDeg').dataset.dirty = '0'; }
-    else { cancelMode3Drag(); }
-    setStatus(data.msg); updateSyncBadge();
-  } catch (err) { if (generation === mode3QueueGeneration) { cancelMode3Drag(); setStatus('蓝线目标发送失败：' + err.message); } }
-  finally { mode3Sending = false; if (mode3Queued !== null) flushMode3Target(); }
-}
-
-function initMode3Dragging() {
-  scopeCanvas.style.touchAction = 'none';
-  function point(e) {
-    const box = scopeCanvas.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
-    return {x:(e.clientX-box.left)*scopeCanvas.width/dpr/box.width, y:(e.clientY-box.top)*scopeCanvas.height/dpr/box.height};
-  }
-  function move(e) {
-    if (!mode3Drag || e.pointerId !== mode3Drag.id) return;
-    if (!mode3CanControl()) { cancelMode3Drag(); return; }
-    const p = point(e), g = circleGeometry;
-    if (Math.hypot(p.x-g.cx,p.y-g.cy) < 15) return;
-    let angle = Math.atan2(p.y-g.cy,p.x-g.cx)*180/Math.PI - 90;
-    angle += 360*Math.round((mode3Drag.last-angle)/360);
-    angle = Math.max(-360,Math.min(360,angle));
-    mode3Drag.last = angle;
-    mode3Preview = angle;
-    document.getElementById('mode3LiveDeg').value = angle.toFixed(2);
-    mode3Queued = angle;
-    flushMode3Target(); requestScopeRedraw();
-    e.preventDefault();
-  }
-  scopeCanvas.addEventListener('pointerdown', e => {
-    if (e.button !== 0 || !mode3CanControl() || trajectoryBusy || !circleGeometry || scopeViewMode === 'time') return;
-    const p = point(e), g = circleGeometry;
-    let ref = computeCurrentRefDeg(Date.now()/1000);
-    if (!Number.isFinite(ref)) ref = 0;
-    const rad = (ref+90)*Math.PI/180, dx = p.x-g.cx, dy = p.y-g.cy;
-    const along = dx*Math.cos(rad)+dy*Math.sin(rad), across = Math.abs(-dx*Math.sin(rad)+dy*Math.cos(rad));
-    if (along < g.rNom*.2 || along > g.rNom+22 || across > 18) return;
-    mode3Drag = {id:e.pointerId,last:ref};
-    scopeCanvas.setPointerCapture(e.pointerId);
-    move(e);
-  });
-  scopeCanvas.addEventListener('pointermove', move);
-  scopeCanvas.addEventListener('pointerup', e => {
-    if (!mode3Drag || e.pointerId !== mode3Drag.id) return;
-    move(e);
-    scopeCanvas.releasePointerCapture(e.pointerId);
-    mode3Drag = null;
-    flushMode3Target();
-  });
-  scopeCanvas.addEventListener('pointercancel', e => {
-    if (mode3Drag?.id === e.pointerId) { mode3Drag = null; flushMode3Target(); }
-  });
-}
-
-function onTrajModeChange() {
-  document.getElementById('trajModeSel').dataset.dirty = '1';
-  const mode = Number(document.getElementById('trajModeSel').value);
-  const input = document.getElementById('trajTargetDeg');
-  input.disabled = mode !== 3 && mode !== 2;
-  input.min = mode === 2 ? '0' : '-360';
-  document.getElementById('trajTargetLabel').textContent = mode === 2 ? '振幅（真实角度 °）' : '目标角度 (°)';
-  if (mode !== 3) input.value = mode === 1 ? '120' : mode === 2 ? document.getElementById('mode3AmplitudeDeg').value : '0';
-}
-
-// =============================================================================
-// 4. 初始化与 SSE 实时遥测流订阅
-// =============================================================================
-window.addEventListener('DOMContentLoaded', () => {
-  initScopeCanvas();
-  updateAllParamUI();
-  applyTrajectoryState(null);
-  try {
-    const savedDelay = localStorage.getItem('furuta_ref_delay_ms');
-    if (savedDelay !== null) {
-      refDelayMs = Math.max(-2500, Math.min(2500, Number(savedDelay) || 0));
-    }
-  } catch (e) {}
-  updateRefDelayUI();
-
-  try {
-    const savedYRange = localStorage.getItem('furuta_scope_yrange');
-    if (savedYRange !== null) {
-      scopeYRangeMode = savedYRange;
-      const sel = document.getElementById('scopeYRangeSelect');
-      if (sel) sel.value = savedYRange;
-    }
-  } catch (e) {}
-  fetchInitialStatus();
-  connectSSE();
-  ['mode2TargetDeg', 'mode3AmplitudeDeg', 'mode3LiveDeg', 'trajTargetDeg'].forEach(id => document.getElementById(id)?.addEventListener('input', e => { e.target.dataset.dirty = '1'; }));
-  setInterval(updateSyncBadge, 250);
-
-  window.addEventListener('keydown', (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') {
-      e.preventDefault();
-      toggleSidebar();
-      return;
-    }
-    if ((e.ctrlKey || e.metaKey) && e.key === '`') {
-      e.preventDefault();
-      toggleBottomDrawer();
-      return;
-    }
-    const tag = document.activeElement ? document.activeElement.tagName : '';
-    if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') {
-      if (e.key === 'Escape') {
-        document.activeElement.blur();
-        sendCharCmd('X');
+      function clearRing() {
+        RING.count = 0;
+        RING.head = 0;
       }
-      return;
-    }
-    if (e.code === 'Space' || e.key === 'Escape') {
-      e.preventDefault();
-      sendCharCmd('X');
-    } else if (e.key === '[') {
-      nudgeZero(-1);
-    } else if (e.key === ']') {
-      nudgeZero(1);
-    }
-  });
 
-  setInterval(() => {
-    const now = performance.now();
-    const dt = (now - lastRateTs) / 1000.0;
-    const hz = dt > 0 ? (rxRateCounter / dt) : 0;
-    rxRateCounter = 0;
-    lastRateTs = now;
-    document.getElementById('fpsText').textContent = `${hz.toFixed(1)} Hz | ${scopeData.length}/${maxPoints}`;
-  }, 1000);
-});
+      function clampDeg(d) {
+        const num = Number(d);
+        if (!Number.isFinite(num)) return 0;
+        return Math.max(-360, Math.min(360, Math.round(num * 2) / 2));
+      }
 
-async function fetchInitialStatus() {
-  try {
-    const res = await fetch('/api/status');
-    const data = await res.json();
-    populatePorts(data.ports || [], data.port || '');
-    setConnState(data.connected, data.port);
-    if (data.board_state) {
-      onBoardState({board: data.board_state, trajectory: data.trajectory, params: data.params, trim: data.m1_trim, pending: data.pending, pending_since: data.pending_since});
-    } else if (data.trajectory) {
-      applyTrajectoryState(data.trajectory);
-    }
-    if (data.params) {
-      currentParams = Object.assign(currentParams, data.params);
-      updateAllParamUI();
-    }
-    if (data.m1_trim) {
-      updateM1TrimUI(data.m1_trim);
-    }
-  } catch (err) {
-    setStatus('正在连接本地串口服务...');
-  }
-}
+      async function apiPost(url, payload) {
+        const resp = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload || {}),
+        });
+        return resp.json();
+      }
 
-function connectSSE() {
-  const es = new EventSource('/api/stream');
-  es.onmessage = (ev) => {
-    try {
-      const msg = JSON.parse(ev.data);
-      if (msg.type === 'telemetry') {
-        onTelemetryFrame(msg.frame, msg.raw);
-      } else if (msg.type === 'params_echo') {
-        onHardwareParamsEcho(msg.params, msg.raw);
-      } else if (msg.type === 'm1trim_echo') {
-        onM1TrimEcho(msg.trim, msg.raw);
-      } else if (msg.type === 'board_state') {
-        onBoardState(msg);
-      } else if (msg.type === 'sync_error') {
-        setStatus(msg.msg);
-      } else if (msg.type === 'traj_state') {
-        if (msg.trajectory) {
-          applyTrajectoryState(msg.trajectory);
+      async function refreshPorts() {
+        try {
+          const resp = await fetch("/api/ports");
+          const data = await resp.json();
+          const cur = el.portSelect.value;
+          el.portSelect.innerHTML = "";
+          const ports = data.ports || [];
+          if (!ports.some((p) => p.device === "COM8")) {
+            ports.unshift({ device: "COM8", description: "COM8 (Default)" });
+          }
+          for (const p of ports) {
+            const opt = document.createElement("option");
+            opt.value = p.device;
+            opt.textContent = p.description ? `${p.device} — ${p.description}` : p.device;
+            el.portSelect.appendChild(opt);
+          }
+          if (cur && ports.some((p) => p.device === cur)) {
+            el.portSelect.value = cur;
+          } else if (ports.some((p) => p.device === "COM8")) {
+            el.portSelect.value = "COM8";
+          }
+        } catch (err) {
+          console.error("refreshPorts failed:", err);
+        }
+      }
+
+      function syncTargetUi(deg) {
+        const d = clampDeg(deg);
+        appState.commandedTargetDeg = d;
+        if (document.activeElement !== el.targetInput) {
+          el.targetInput.value = d.toFixed(1).replace(/\.0$/, "");
+        }
+        el.targetSlider.value = String(d);
+      }
+
+      async function sendTarget(deg, immediate = true) {
+        const d = clampDeg(deg);
+        syncTargetUi(d);
+        const now = performance.now();
+        if (!immediate && now - appState.lastDragSentMs < 25) {
+          return;
+        }
+        appState.lastDragSentMs = now;
+        try {
+          await apiPost("/api/target", { deg: d, proto: "0x09" });
+        } catch (err) {
+          console.error("sendTarget error:", err);
+        }
+      }
+
+      async function sendCmd(cmd) {
+        try {
+          await apiPost("/api/cmd", { cmd });
+        } catch (err) {
+          console.error("sendCmd error:", err);
+        }
+      }
+
+      function updateStatusUi(st) {
+        appState.connected = Boolean(st.connected);
+        appState.sampleHz = st.sample_hz || 0;
+        appState.crcErrors = st.crc_errors || 0;
+        appState.droppedPackets = st.dropped_packets || 0;
+        if (st.latest) {
+          appState.latest = st.latest;
+        }
+
+        el.btnConnect.textContent = appState.connected ? "Disconnect" : "Connect";
+        el.btnConnect.className = appState.connected ? "btn-stop" : "btn-primary";
+
+        if (appState.connected) {
+          const errTag = appState.crcErrors > 0 || appState.droppedPackets > 0
+            ? ` · CRC:${appState.crcErrors} Drop:${appState.droppedPackets}`
+            : "";
+          el.badgeLink.textContent = `${st.port} @ ${(st.baud / 1e6).toFixed(2)}M · ${appState.sampleHz.toFixed(0)} Hz${errTag}`;
+          el.badgeLink.className = appState.crcErrors > 0 ? "badge warn" : "badge ok";
         } else {
-          boardSnapshot = null; lastBoardAt = 0;
-          applyTrajectoryState(null); updateSyncBadge();
+          el.badgeLink.textContent = "OFFLINE";
+          el.badgeLink.className = "badge";
         }
-      } else if (msg.type === 'conn_state') {
-        setConnState(msg.connected, msg.port);
-        if (msg.msg) setStatus(msg.msg);
-      } else if (msg.type === 'raw_line') {
-        appendConsoleLine(msg.raw);
+
+        const p = appState.latest;
+        if (!p) return;
+
+        el.badgeFsm.textContent = `FSM: ${p.fsm_name}`;
+        el.badgeFsm.className =
+          p.fsm_state === 2 ? "badge ok" :
+          p.fsm_state === 3 ? "badge err" :
+          p.fsm_state === 1 ? "badge warn" : "badge info";
+
+        el.badgeMotor.textContent = p.motor_en ? "MOTOR: RUN" : "MOTOR: IDLE";
+        el.badgeMotor.className = p.motor_en ? "badge ok" : "badge";
+
+        el.badgeCalib.textContent = p.calib_done ? "CALIB: OK" : "CALIB: WAIT";
+        el.badgeCalib.className = p.calib_done ? "badge ok" : "badge warn";
+
+        el.badgeLock.textContent = p.stiction_locked ? "LOCKED |PWM|<=14" : "ACTIVE DRIVE";
+        el.badgeLock.className = p.stiction_locked ? "badge ok" : "badge info";
+
+        el.badgeLimit.style.display = p.soft_limit_err ? "inline-block" : "none";
+        el.badgeLimit.className = "badge err";
+
+        el.valTheta.textContent = `${p.theta_deg >= 0 ? "+" : ""}${p.theta_deg.toFixed(2)}°`;
+        el.valAlpha.textContent = `${p.alpha_deg >= 0 ? "+" : ""}${p.alpha_deg.toFixed(2)}°`;
+        el.valTarget.textContent = `${p.target_deg >= 0 ? "+" : ""}${p.target_deg.toFixed(1)}°`;
+
+        el.valPwm.textContent = `${p.pwm_duty >= 0 ? "+" : ""}${p.pwm_duty}`;
+        el.valPwm.className = "val " + (p.stiction_locked ? "emerald" : "rose");
+
+        const errDeg = p.alpha_deg - p.target_deg;
+        el.valErr.textContent = `${errDeg >= 0 ? "+" : ""}${errDeg.toFixed(2)}°`;
+        el.valAdc.textContent = `${p.raw_adc} / ${p.zero_eff}`;
       }
-    } catch (e) {}
-  };
-}
 
-// =============================================================================
-// 5. 遥测帧消费与侧边栏按需更新
-// =============================================================================
-let refDelayMs = 0;
-let autoFitEnabled = true;
-let autoFitSamples = [];
-let autoFitContextKey = '';
-let autoFitLastUpdate = null;
-const MODE3_OMEGA = 2 * Math.PI * 0.2;
-const MODE3_PERIOD_MS = 5000;
-const AUTO_FIT_RATE_MS_PER_SEC = 150;
-
-function setAutoFitStatus(message) {
-  for (const id of ['delayFitStatus', 'delayFitStatusTab1']) {
-    const el = document.getElementById(id);
-    if (el) el.textContent = message;
-  }
-}
-
-function resetAutoDelaySamples() {
-  autoFitSamples = [];
-  autoFitLastUpdate = null;
-  setAutoFitStatus(autoFitEnabled ? '等待 Mode 3 正弦运行' : '自动拟合已关闭');
-}
-
-function toggleAutoDelayFit(enabled) {
-  autoFitEnabled = !!enabled;
-  const chk1 = document.getElementById('chkAutoDelayFit');
-  const chk2 = document.getElementById('chkAutoDelayFitTab1');
-  if (chk1) chk1.checked = autoFitEnabled;
-  if (chk2) chk2.checked = autoFitEnabled;
-  autoFitLastUpdate = null;
-  setAutoFitStatus(autoFitEnabled ? '等待有效正弦数据' : '自动拟合已关闭');
-}
-
-function setRefDelay(val, automatic = false) {
-  if (!automatic && autoFitEnabled) toggleAutoDelayFit(false);
-  refDelayMs = Math.max(-2500, Math.min(2500, Math.round(Number(val) || 0)));
-  try {
-    localStorage.setItem('furuta_ref_delay_ms', String(refDelayMs));
-  } catch (e) {}
-  updateRefDelayUI();
-  // Rephase each historical point using the reference recorded at that point.
-  for (let i = 0; i < scopeData.length; i++) {
-    if (scopeData[i].refBasis) scopeData[i].ref = shiftedMode3Reference(scopeData[i].refBasis, refDelayMs);
-  }
-  requestScopeRedraw();
-}
-
-function stepRefDelay(delta) {
-  setRefDelay(refDelayMs + delta);
-}
-
-function onRefDelayInputChange(val) {
-  setRefDelay(val);
-}
-
-function updateRefDelayUI() {
-  const sec = (refDelayMs / 1000.0).toFixed(2);
-  const text = `${refDelayMs >= 0 ? '+' : ''}${refDelayMs} ms (${sec} s)`;
-  const textShort = `${refDelayMs >= 0 ? '+' : ''}${refDelayMs} ms`;
-
-  const elEcho = document.getElementById('refDelayEcho');
-  if (elEcho) elEcho.textContent = text;
-
-  const elEcho1 = document.getElementById('refDelayEchoTab1');
-  if (elEcho1) elEcho1.textContent = textShort;
-
-  const elInp = document.getElementById('inp_refDelayMs');
-  if (elInp && document.activeElement !== elInp) elInp.value = refDelayMs;
-
-  const elRng = document.getElementById('rng_refDelay');
-  if (elRng) elRng.value = refDelayMs;
-
-  const elRng1 = document.getElementById('rng_refDelayTab1');
-  if (elRng1) elRng1.value = refDelayMs;
-}
-
-function solve3x3Matrix(A, B) {
-  const [a11, a12, a13] = A[0];
-  const [a21, a22, a23] = A[1];
-  const [a31, a32, a33] = A[2];
-  const det = a11 * (a22 * a33 - a23 * a32) - a12 * (a21 * a33 - a23 * a31) + a13 * (a21 * a32 - a22 * a31);
-  if (Math.abs(det) < 1e-9) return null;
-  function det3(c1, c2, c3) {
-    return c1[0] * (c2[1] * c3[2] - c2[2] * c3[1]) - c2[0] * (c1[1] * c3[2] - c1[2] * c3[1]) + c3[0] * (c1[1] * c2[2] - c1[2] * c2[1]);
-  }
-  const x = det3(B, [a12, a22, a32], [a13, a23, a33]) / det;
-  const y = det3([a11, a21, a31], B, [a13, a23, a33]) / det;
-  const z = det3([a11, a21, a31], [a12, a22, a32], B) / det;
-  return [x, y, z];
-}
-
-function fitSineDelay() {
-  const n = autoFitSamples.length;
-  if (currentModeSlot !== 3 || n < 15 || autoFitSamples[n - 1].ts - autoFitSamples[0].ts < 1.5) return null;
-
-  let s_s2 = 0, s_sc = 0, s_s = 0, s_c2 = 0, s_c = 0;
-  let s_ys = 0, s_yc = 0, s_y = 0, yMin = Infinity, yMax = -Infinity;
-  for (const pt of autoFitSamples) {
-    const {s, c, y} = pt;
-    s_s2 += s * s; s_sc += s * c; s_s += s;
-    s_c2 += c * c; s_c += c;
-    s_ys += y * s; s_yc += y * c; s_y += y;
-    yMin = Math.min(yMin, y); yMax = Math.max(yMax, y);
-  }
-  const sol = solve3x3Matrix(
-    [[s_s2, s_sc, s_s], [s_sc, s_c2, s_c], [s_s, s_c, n]],
-    [s_ys, s_yc, s_y]
-  );
-  if (!sol) return null;
-  const [a, b, offset] = sol;
-  const amp = Math.hypot(a, b);
-  if (!Number.isFinite(amp) || amp < 2.5 || yMax - yMin < Math.max(1, amp * 0.18)) return null;
-  let squaredError = 0;
-  for (const pt of autoFitSamples) squaredError += (pt.y - (a * pt.s + b * pt.c + offset)) ** 2;
-  const residual = Math.sqrt(squaredError / n);
-  if (residual > Math.max(1.5, amp * 0.6)) return null;
-  return { delayMs: Math.round(Math.atan2(-b, a) / MODE3_OMEGA * 1000), amp, offset, residual };
-}
-
-function autoFitMode3Delay(showToast = true) {
-  if (currentModeSlot !== 3 || activeTraj.sourceMode !== 'sine') {
-    if (showToast) setStatus('⚠️ 自动延迟拟合仅在 Mode 3 正弦模式下可用');
-    return false;
-  }
-  toggleAutoDelayFit(true);
-  const fit = fitSineDelay();
-  if (showToast) setStatus(fit ? '已开始逐步拟合显示延迟' : '已开启自动拟合，正在收集有效运动数据');
-  return true;
-}
-
-function wrapMode3Delay(value) {
-  while (value > MODE3_PERIOD_MS / 2) value -= MODE3_PERIOD_MS;
-  while (value < -MODE3_PERIOD_MS / 2) value += MODE3_PERIOD_MS;
-  return value;
-}
-
-function getMode3NominalReference(ts) {
-  if (currentModeSlot !== 3 || activeTraj.sourceMode !== 'sine') return null;
-  if (activeTraj.source === 'board') {
-    const ref = activeTraj.reference;
-    const dt = ts - lastBoardAt;
-    if (!boardSnapshot || activeTraj.phase !== 'tracking' || !ref || !ref.steady ||
-        !Number.isFinite(ref.position_deg) || !Number.isFinite(ref.velocity_deg_s) || Math.abs(dt) > 1.2) return null;
-    const center = Number.isFinite(ref.center_deg) ? ref.center_deg : 0;
-    const p = ref.position_deg - center;
-    const q = ref.velocity_deg_s / MODE3_OMEGA;
-    return {center, p: p * Math.cos(MODE3_OMEGA * dt) + q * Math.sin(MODE3_OMEGA * dt),
-      q: q * Math.cos(MODE3_OMEGA * dt) - p * Math.sin(MODE3_OMEGA * dt), source: '板端相位'};
-  }
-  // With ordinary ASCII telemetry there is no board sine-phase readback.
-  // This is a host-generated display reference, not the confirmed target phase.
-  const amp = activeTraj.amplitudeDeg;
-  const start = activeTraj.startTime / 1000;
-  if (activeTraj.source !== 'host' || activeTraj.phase !== 'tracking' || !Number.isFinite(amp) || !Number.isFinite(start)) return null;
-  const phase = MODE3_OMEGA * (ts - start);
-  return {center: 0, p: amp * Math.sin(phase), q: amp * Math.cos(phase), source: '主机估计相位'};
-}
-
-function shiftedMode3Reference(ref, delayMs) {
-  const phase = MODE3_OMEGA * delayMs / 1000;
-  return ref.center + ref.p * Math.cos(phase) - ref.q * Math.sin(phase);
-}
-
-function observeMode3Delay(f, ref) {
-  const ts = f.timestamp;
-  const magnitude = ref ? Math.hypot(ref.p, ref.q) : 0;
-  if (!isConnected || currentModeSlot !== 3 || activeTraj.sourceMode !== 'sine' ||
-      f.state !== 2 || !f.motor_en || !Number.isFinite(ts) ||
-      !Number.isFinite(f.alpha_deg_precise) || magnitude < 0.5 || mode3Preview !== null) {
-    if (autoFitSamples.length) resetAutoDelaySamples();
-    return;
-  }
-  const last = autoFitSamples[autoFitSamples.length - 1];
-  if (last && (ts <= last.ts || ts - last.ts > 0.75)) resetAutoDelaySamples();
-  autoFitSamples.push({ts, s: ref.p / magnitude, c: ref.q / magnitude, y: f.alpha_deg_precise});
-  while (autoFitSamples.length && ts - autoFitSamples[0].ts > 4.5) autoFitSamples.shift();
-  if (!autoFitEnabled) return;
-  if (autoFitLastUpdate !== null && ts - autoFitLastUpdate < 0.25) return;
-  const dt = autoFitLastUpdate === null ? 0.25 : Math.min(0.3, ts - autoFitLastUpdate);
-  autoFitLastUpdate = ts;
-  const fit = fitSineDelay();
-  if (!fit) {
-    setAutoFitStatus(`${ref.source} · 等待足够且稳定的运动数据`);
-    return;
-  }
-  const difference = wrapMode3Delay(fit.delayMs - refDelayMs);
-  if (Math.abs(difference) > 5) {
-    const step = Math.sign(difference) * Math.min(Math.abs(difference) * 0.2, dt * AUTO_FIT_RATE_MS_PER_SEC);
-    setRefDelay(wrapMode3Delay(refDelayMs + step), true);
-  }
-  const sign = value => `${value >= 0 ? '+' : ''}${value}`;
-  setAutoFitStatus(`${ref.source} · 逐步拟合 ${sign(refDelayMs)} → ${sign(fit.delayMs)} ms`);
-}
-
-function computeCurrentRefDeg(nowSec) {
-  if (currentModeSlot === 3) {
-    if (mode3CanControl() && mode3Preview !== null) return mode3Preview;
-    if (activeTraj.sourceMode === 'manual') {
-      if (boardSnapshot && activeTraj.reference && Number.isFinite(activeTraj.reference.position_deg)) {
-        return activeTraj.reference.position_deg;
+      function degToCanvasRad(deg) {
+        // 0° at bottom (+Y), clockwise positive angle convention matching rig hardware
+        return ((deg + 90) * Math.PI) / 180.0;
       }
-      return activeTraj.targetDeg ?? 0;
-    }
-    const ref = getMode3NominalReference(nowSec);
-    return ref ? shiftedMode3Reference(ref, refDelayMs) : NaN;
-  }
-  if (currentModeSlot === null && activeTraj.mode === null) return NaN;
-  return activeTraj.targetDeg ?? 0;
-}
 
-function onTelemetryFrame(f, rawLine) {
-  rxTotalCount++;
-  rxRateCounter++;
-  document.getElementById('rxCountLbl').textContent = rxTotalCount;
-  if (rawLine) appendConsoleLine(rawLine);
-
-  latestRawAdc = f.raw_adc;
-  latestAlphaDeg = f.alpha_deg_precise;
-
-  const refBasis = mode3Preview === null ? getMode3NominalReference(f.timestamp) : null;
-  observeMode3Delay(f, refBasis);
-  const refDeg = refBasis ? shiftedMode3Reference(refBasis, refDelayMs) : computeCurrentRefDeg(f.timestamp);
-
-  // 状态徽章
-  const stateNames = ['待机', '起摆中', '平衡态', '保护锁死'];
-  const stateCls   = ['pill-badge', 'pill-badge warn', 'pill-badge ok', 'pill-badge err'];
-  const sIdx = (f.state >= 0 && f.state < 4) ? f.state : 0;
-  const bFsm = document.getElementById('badgeFsm');
-  bFsm.textContent = `${stateNames[sIdx]}${f.motor_en ? '·运行' : ''}`;
-  bFsm.className = stateCls[sIdx];
-
-  document.getElementById('badgeCalib').textContent = f.calib_done ? '零位: 已标定' : '零位: 未标定';
-  document.getElementById('badgeLimit').textContent = f.soft_limit ? '限位: 超限!' : '限位: 正常';
-
-  const flNum = f.dbg_fl ? parseInt(f.dbg_fl, 16) : 0;
-  const srvLocked  = (flNum & 0x02) !== 0;
-  const srvArrived = (flNum & 0x01) !== 0;
-  document.getElementById('badgeLock').textContent = srvLocked ? '🔒 伺服自锁' : (srvArrived ? '✅ 伺服到站' : '伺服: 待命');
-
-  // 侧边栏内对应卡片数值更新
-  const signInt = (v, pad=4) => (v >= 0 ? '+' : '-') + String(Math.abs(Math.round(v))).padStart(pad, '0');
-  const adcDelta = f.raw_adc - f.zero_offset;
-
-  document.getElementById('valAdcZr').textContent    = `${f.raw_adc} / ${f.zero_offset}`;
-  document.getElementById('subAdcDelta').textContent = `${adcDelta >= 0 ? '+' : ''}${adcDelta} 码`;
-  document.getElementById('valPulse').textContent    = `${signInt(f.pulse_cnt, 5)} pls`;
-  document.getElementById('subKey').textContent      = f.key_mask || '1111';
-
-  document.getElementById('valPk12').textContent = `${signInt(f.pk1 || 0, 4)} / ${signInt(f.pk2 || 0, 4)}`;
-  document.getElementById('valPk34').textContent = `${signInt(f.pk3 || 0, 4)} / ${signInt(f.pk4 || 0, 4)}`;
-
-  const flHex = (f.dbg_fl || '00').toUpperCase();
-  document.getElementById('subDbg').textContent    = `FL=0x${flHex} | TP=${String(f.dbg_tp || 0).padStart(2, '0')}`;
-  document.getElementById('valDbgDz').textContent  = `${signInt(f.dbg_dz || 0, 2)} 码`;
-  const armVelocityPhysical = (f.dbg_v || 0) * (4000.0 / 1040.0);
-  document.getElementById('valDbgVel').textContent = `${armVelocityPhysical >= 0 ? '+' : ''}${armVelocityPhysical.toFixed(2)} °/s`;
-
-  for (let b = 0; b <= 5; b++) {
-    const el = document.getElementById(`flgBox${b}`);
-    if (el) el.classList.toggle('on', (flNum & (1 << b)) !== 0);
-  }
-
-  if (!scopePaused) {
-    scopeData.push({
-      ts: f.timestamp,
-      th: f.theta_deg,
-      al_p: f.alpha_deg_precise,
-      ref: refDeg,
-      refBasis,
-      pwm: f.pwm_duty,
-      pk1: f.pk1 || 0,
-      pk2: f.pk2 || 0,
-      pk3: f.pk3 || 0,
-      pk4: f.pk4 || 0,
-      locked: srvLocked
-    });
-    if (scopeData.length > maxPoints) {
-      scopeData.splice(0, scopeData.length - maxPoints);
-    }
-    requestScopeRedraw();
-  }
-}
-
-function onHardwareParamsEcho(p, rawLine) {
-  if (rawLine) appendConsoleLine(rawLine);
-  if (boardSnapshot) return; // legacy decimal formatting is not the state authority
-  if (!boardSnapshot && !paramsDirty) {
-    currentParams = Object.assign(currentParams, p);
-    updateAllParamUI();
-  }
-  setStatus(`已同步板卡参数回显: K1=${p.K1} K2=${p.K2} K3=${p.K3} K4=${p.K4_min}/${p.K4_max} ZERO=${p.ZERO}`);
-}
-
-function onM1TrimEcho(t, rawLine) {
-  if (rawLine) appendConsoleLine(rawLine);
-  if (boardSnapshot) return;
-  if (!boardSnapshot) updateM1TrimUI(t);
-  setStatus(`已同步 Mode 1 靶心微调: SET=${t.set >= 0 ? '+' : ''}${t.set} AP=${t.ap >= 0 ? '+' : ''}${t.ap} TGT=${t.tgt}`);
-}
-
-function updateM1TrimUI(t) {
-  mode1AppliedTrim = t.ap;
-  const sStr = (t.set >= 0 ? '+' : '') + t.set;
-  const aStr = (t.ap >= 0 ? '+' : '') + t.ap;
-  const tgtStr = String(t.tgt).padStart(4, '0');
-  document.getElementById('m1TrimEchoLbl').textContent = `硬件回显: SET=${sStr} AP=${aStr} TGT=${tgtStr}`;
-  if (document.activeElement !== document.getElementById('rng_TRIM')) document.getElementById('rng_TRIM').value = t.set;
-  document.getElementById('phys_TRIM').textContent = `${t.tgt} pls (${(t.tgt * (360.0 / 1040.0)).toFixed(2)}°)`;
-}
-
-// =============================================================================
-// 6. 高帧率三通道时域波形 + 标准圆极坐标渲染引擎
-// =============================================================================
-let scopeCanvas = null;
-let scopeCtx = null;
-let redrawPending = false;
-
-function initScopeCanvas() {
-  scopeCanvas = document.getElementById('scopeCanvas');
-  scopeCtx = scopeCanvas.getContext('2d');
-  const ro = new ResizeObserver(() => resizeCanvas());
-  ro.observe(scopeCanvas.parentElement);
-  resizeCanvas();
-
-  initMode3Dragging();
-  scopeCanvas.addEventListener('mousemove', (e) => {
-    const rect = scopeCanvas.getBoundingClientRect();
-    hoverMouseX = e.clientX - rect.left;
-    hoverMouseY = e.clientY - rect.top;
-    requestScopeRedraw();
-  });
-  scopeCanvas.addEventListener('mouseleave', () => {
-    hoverMouseX = null;
-    hoverMouseY = null;
-    requestScopeRedraw();
-  });
-}
-
-function resizeCanvas() {
-  if (!scopeCanvas) return;
-  const dpr = window.devicePixelRatio || 1;
-  const rect = scopeCanvas.parentElement.getBoundingClientRect();
-  const cw = Math.max(300, Math.floor((rect.width - 20) * dpr));
-  const ch = Math.max(200, Math.floor((rect.height - 16) * dpr));
-  scopeCanvas.width = cw;
-  scopeCanvas.height = ch;
-  scopeCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  requestScopeRedraw();
-}
-
-function requestScopeRedraw() {
-  if (!redrawPending) {
-    redrawPending = true;
-    requestAnimationFrame(() => {
-      redrawPending = false;
-      drawScope();
-    });
-  }
-}
-
-function drawScope() {
-  if (!scopeCtx || !scopeCanvas) return;
-  const dpr = window.devicePixelRatio || 1;
-  const w = scopeCanvas.width / dpr;
-  const h = scopeCanvas.height / dpr;
-  const ctx = scopeCtx;
-
-  ctx.fillStyle = '#0d121d';
-  ctx.fillRect(0, 0, w, h);
-
-  if (scopeViewMode === 'time') {
-    drawTimeDomain(ctx, 0, 0, w, h);
-  } else if (scopeViewMode === 'circle') {
-    drawStandardCircle(ctx, 0, 0, w, h);
-  } else if (scopeViewMode === 'split') {
-    const circleW = Math.min(480, Math.floor(w * 0.42));
-    const timeW = w - circleW;
-    drawTimeDomain(ctx, 0, 0, timeW, h);
-    ctx.strokeStyle = 'rgba(148, 163, 184, 0.16)';
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(timeW, 8);
-    ctx.lineTo(timeW, h - 8);
-    ctx.stroke();
-    drawStandardCircle(ctx, timeW, 0, circleW, h);
-  }
-}
-
-let currentSmoothedArmRange = 45;
-let scopeYRangeMode = 'auto_fast';
-
-function onYRangeChange() {
-  const sel = document.getElementById('scopeYRangeSelect');
-  if (sel) {
-    scopeYRangeMode = sel.value;
-    try {
-      localStorage.setItem('furuta_scope_yrange', scopeYRangeMode);
-    } catch (e) {}
-    currentSmoothedArmRange = 45;
-  }
-  requestScopeRedraw();
-}
-
-function calculateArmRange(nowTargetDeg) {
-  if (scopeYRangeMode !== 'auto_fast' && scopeYRangeMode !== 'auto_1s' && scopeYRangeMode !== 'auto_full') {
-    return Number(scopeYRangeMode) || 45;
-  }
-
-  const n = scopeData.length;
-  if (n === 0) {
-    const t = Number.isFinite(nowTargetDeg) ? Math.abs(nowTargetDeg) : 30;
-    return Math.max(30, Math.ceil((t + 5) / 15) * 15);
-  }
-
-  let sampleWindowCount = n;
-  if (scopeYRangeMode === 'auto_fast') {
-    sampleWindowCount = Math.min(n, 50); // ~2.5s window at 20Hz
-  } else if (scopeYRangeMode === 'auto_1s') {
-    sampleWindowCount = Math.min(n, 25); // ~1.2s window at 20Hz
-  }
-
-  const startIdx = n - sampleWindowCount;
-  let peak = Number.isFinite(nowTargetDeg) ? Math.abs(nowTargetDeg) : 0;
-  for (let i = startIdx; i < n; i++) {
-    const d = scopeData[i];
-    const al = Math.abs(d.al_p || 0);
-    const rf = Number.isFinite(d.ref) ? Math.abs(d.ref) : 0;
-    if (al > peak) peak = al;
-    if (rf > peak) peak = rf;
-  }
-
-  // Tighter quantization in steps of 15° (e.g. 30°, 45°, 60°, 75°, 90°, 105°, 120°, 135°, 150°, 180°)
-  const targetRange = Math.max(30, Math.ceil((peak + 4) / 15) * 15);
-
-  if (targetRange > currentSmoothedArmRange) {
-    // Expand immediately so transient overshoots are never clipped
-    currentSmoothedArmRange = targetRange;
-  } else if (targetRange < currentSmoothedArmRange) {
-    // Smoothly decay down over ~0.8s (step down ~12% each redraw, min step 1°)
-    const diff = currentSmoothedArmRange - targetRange;
-    const step = Math.max(1, diff * 0.12);
-    currentSmoothedArmRange = Math.max(targetRange, currentSmoothedArmRange - step);
-  }
-
-  return Math.round(currentSmoothedArmRange);
-}
-
-function drawTimeDomain(ctx, x0, y0, w, h) {
-  const selectedTarget = computeCurrentRefDeg(Date.now() / 1000);
-  const armRange = calculateArmRange(selectedTarget);
-  const allLanes = [
-    {
-      id: 0,
-      title: 'CH1 · 摆杆偏角 θ (TH)',
-      unit: '°',
-      min: -25,
-      max: 25,
-      color: '#38bdf8',
-      bands: [
-        { val: 3.0, color: 'rgba(16, 185, 129, 0.35)' },
-        { val: 11.0, color: 'rgba(245, 158, 11, 0.35)' }
-      ],
-      getter: (d) => d.th
-    },
-    {
-      id: 1,
-      title: 'CH2 · 转臂 α (金:实测 / 蓝虚线:显示参考)',
-      unit: '°',
-      min: -armRange,
-      max: armRange,
-      color: '#fbbf24',
-      bands: [
-        { val: (currentModeSlot === 3) ? (activeTraj.amplitudeDeg || 25.0) : (Number.isFinite(activeTraj.targetDeg) ? Math.abs(activeTraj.targetDeg) : 120.0), color: 'rgba(56, 189, 248, 0.22)' }
-      ],
-      getter: (d) => d.al_p
-    }
-  ];
-
-  const activeLanes = allLanes.filter((ln) => channelVisible[ln.id]);
-  const numLanes = activeLanes.length;
-  if (numLanes === 0) return;
-
-  const padL = x0 + 58;
-  const padR = 14;
-  const padT = y0 + 10;
-  const padB = 10;
-  const gap  = 10;
-  const plotW = Math.max(60, w - 58 - padR);
-  const laneH = (h - 20 - gap * (numLanes - 1)) / numLanes;
-
-  const n = scopeData.length;
-  const stepX = plotW / Math.max(1, maxPoints - 1);
-  const xStart = padL + plotW - Math.max(0, n - 1) * stepX;
-
-  activeLanes.forEach((ln, visIdx) => {
-    const yTop = padT + visIdx * (laneH + gap);
-    const yBot = yTop + laneH;
-    const yMid = (yTop + yBot) / 2.0;
-    const span = ln.max - ln.min;
-    const valToY = (v) => {
-      const c = Math.max(ln.min, Math.min(ln.max, v));
-      return yBot - ((c - ln.min) / span) * laneH;
-    };
-
-    ctx.fillStyle = '#121826';
-    ctx.fillRect(padL, yTop, plotW, laneH);
-
-    ctx.strokeStyle = 'rgba(148, 163, 184, 0.05)';
-    ctx.lineWidth = 1;
-    for (let c = 1; c < 8; c++) {
-      const gx = padL + (plotW / 8) * c;
-      ctx.beginPath();
-      ctx.moveTo(gx, yTop);
-      ctx.lineTo(gx, yBot);
-      ctx.stroke();
-    }
-
-    if (ln.id === 1 && n >= 2) {
-      ctx.fillStyle = 'rgba(16, 185, 129, 0.09)';
-      for (let i = 0; i < n; i++) {
-        if (scopeData[i].locked) {
-          const px = xStart + i * stepX;
-          ctx.fillRect(px - stepX * 0.5, yTop, stepX + 1, laneH);
-        }
+      function pointerToDeg(clientX, clientY) {
+        const rect = el.dialCanvas.getBoundingClientRect();
+        const cx = rect.left + rect.width / 2;
+        const cy = rect.top + rect.height / 2;
+        const dx = clientX - cx;
+        const dy = clientY - cy;
+        let deg = (Math.atan2(dy, dx) * 180.0) / Math.PI - 90.0;
+        // Unwrap nearest to commandedTargetDeg so users can smoothly drag past ±180° up to ±360°
+        while (deg - appState.commandedTargetDeg > 180) deg -= 360;
+        while (deg - appState.commandedTargetDeg < -180) deg += 360;
+        return clampDeg(deg);
       }
-    }
 
-    ctx.strokeStyle = 'rgba(148, 163, 184, 0.14)';
-    ctx.lineWidth = 1;
-    ctx.strokeRect(padL, yTop, plotW, laneH);
+      function drawDial() {
+        const c = el.dialCanvas;
+        const ctx = c.getContext("2d");
+        const w = c.width;
+        const h = c.height;
+        const cx = w / 2;
+        const cy = h / 2;
+        const r = 92;
 
-    ctx.strokeStyle = 'rgba(148, 163, 184, 0.22)';
-    ctx.setLineDash([4, 4]);
-    ctx.beginPath();
-    ctx.moveTo(padL, yMid);
-    ctx.lineTo(padL + plotW, yMid);
-    ctx.stroke();
-    ctx.setLineDash([]);
+        ctx.clearRect(0, 0, w, h);
 
-    ln.bands.forEach((b) => {
-      const yPos = valToY(b.val);
-      const yNeg = valToY(-b.val);
-      ctx.strokeStyle = b.color;
-      ctx.setLineDash([3, 3]);
-      ctx.beginPath();
-      ctx.moveTo(padL, yPos);
-      ctx.lineTo(padL + plotW, yPos);
-      ctx.moveTo(padL, yNeg);
-      ctx.lineTo(padL + plotW, yNeg);
-      ctx.stroke();
-      ctx.setLineDash([]);
-    });
-
-    ctx.fillStyle = '#64748b';
-    ctx.font = '11px Consolas, monospace';
-    ctx.textAlign = 'right';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(`+${ln.max}${ln.unit}`, padL - 6, yTop + 10);
-    ctx.fillText(`0${ln.unit}`, padL - 6, yMid);
-    ctx.fillText(`${ln.min}${ln.unit}`, padL - 6, yBot - 10);
-
-    if (n >= 2) {
-      ctx.save();
-      ctx.beginPath();
-      ctx.rect(padL, yTop, plotW, laneH);
-      ctx.clip();
-
-      if (ln.id === 1) {
-        ctx.strokeStyle = '#38bdf8';
-        ctx.lineWidth = 1.6;
-        ctx.setLineDash([6, 4]);
+        // Outer ring
         ctx.beginPath();
-        for (let i = 0; i < n; i++) {
-          if (!Number.isFinite(scopeData[i].ref)) continue;
-          const px = xStart + i * stepX;
-          const py = valToY(scopeData[i].ref);
-          if (i === 0 || !Number.isFinite(scopeData[i - 1].ref)) ctx.moveTo(px, py);
-          else ctx.lineTo(px, py);
-        }
+        ctx.arc(cx, cy, r, 0, Math.PI * 2);
+        ctx.strokeStyle = "#2b3854";
+        ctx.lineWidth = 2;
         ctx.stroke();
-        ctx.setLineDash([]);
-      }
 
-      ctx.strokeStyle = ln.color;
-      ctx.lineWidth = 2.0;
-      ctx.beginPath();
-      for (let i = 0; i < n; i++) {
-        const px = xStart + i * stepX;
-        const py = valToY(ln.getter(scopeData[i]));
-        if (i === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
-      }
-      ctx.stroke();
-      ctx.restore();
-    }
+        // Degree ticks (every 30 deg)
+        ctx.font = "10px JetBrains Mono, monospace";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        for (let d = 0; d < 360; d += 30) {
+          const a = degToCanvasRad(d);
+          const inner = d % 90 === 0 ? r - 10 : r - 5;
+          ctx.beginPath();
+          ctx.moveTo(cx + Math.cos(a) * inner, cy + Math.sin(a) * inner);
+          ctx.lineTo(cx + Math.cos(a) * r, cy + Math.sin(a) * r);
+          ctx.strokeStyle = d % 90 === 0 ? "#64748b" : "#334155";
+          ctx.lineWidth = d % 90 === 0 ? 2 : 1;
+          ctx.stroke();
+        }
+        ctx.fillStyle = "#8b9bb4";
+        ctx.fillText("0°", cx, cy + r + 14);
+        ctx.fillText("+90°", cx - r - 18, cy);
+        ctx.fillText("-90°", cx + r + 18, cy);
+        ctx.fillText("±180°", cx, cy - r - 14);
 
-    ctx.fillStyle = ln.color;
-    ctx.font = '700 13px "Segoe UI", "Microsoft YaHei", sans-serif';
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'top';
-    let hdr = ln.title;
-    if (n > 0) {
-      const last = scopeData[n - 1];
-      if (ln.id === 0) {
-        hdr += `   ${last.th >= 0 ? '+' : ''}${last.th.toFixed(1)}°`;
-      } else if (ln.id === 1) {
-        const err = last.al_p - last.ref;
-        hdr += `   实测: ${last.al_p >= 0 ? '+' : ''}${last.al_p.toFixed(2)}°  |  显示参考: ${formatDegrees(last.ref, 1)}  |  对齐差: ${formatDegrees(err)}`;
-      }
-    }
-    ctx.fillText(hdr, padL + 10, yTop + 7);
-  });
+        const p = appState.latest;
+        const alphaDeg = p ? p.alpha_deg : 0;
+        const thetaDeg = p ? p.theta_deg : 0;
+        const tgtDeg = appState.draggingDial
+          ? appState.commandedTargetDeg
+          : (p ? p.target_deg : appState.commandedTargetDeg);
 
-  if (hoverMouseX !== null && hoverMouseX >= padL && hoverMouseX <= padL + plotW && n >= 2) {
-    const idx = Math.round((hoverMouseX - xStart) / stepX);
-    if (idx >= 0 && idx < n) {
-      const pt = scopeData[idx];
-      const px = xStart + idx * stepX;
-
-      ctx.strokeStyle = 'rgba(248, 250, 252, 0.45)';
-      ctx.lineWidth = 1;
-      ctx.setLineDash([4, 4]);
-      ctx.beginPath();
-      ctx.moveTo(px, padT);
-      ctx.lineTo(px, y0 + h - padB);
-      ctx.stroke();
-      ctx.setLineDash([]);
-
-      const tip = `TH: ${pt.th >= 0 ? '+' : ''}${pt.th}°  |  α: ${pt.al_p >= 0 ? '+' : ''}${pt.al_p.toFixed(2)}° (Ref: ${formatDegrees(pt.ref, 1)})  |  PWM: ${pt.pwm}`;
-      ctx.font = '11px Consolas, monospace';
-      const tw = ctx.measureText(tip).width + 18;
-      const tx = Math.min(x0 + w - padR - tw, Math.max(padL + 6, px + 10));
-      const ty = padT + 6;
-      ctx.fillStyle = 'rgba(15, 20, 32, 0.92)';
-      ctx.strokeStyle = 'rgba(56, 189, 248, 0.6)';
-      ctx.lineWidth = 1;
-      ctx.fillRect(tx, ty, tw, 24);
-      ctx.strokeRect(tx, ty, tw, 24);
-      ctx.fillStyle = '#f8fafc';
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(tip, tx + 9, ty + 12);
-    }
-  }
-}
-
-function drawStandardCircle(ctx, x0, y0, w, h) {
-  const isNarrow = (w < 440);
-  const cx = x0 + w / 2.0;
-  // 零度置于正下方，底部预留读数与状态空间，微调圆心垂直位置
-  const cy = y0 + h / 2.0 - 6;
-  const maxR = Math.max(65, Math.min(w - (isNarrow ? 40 : 72), h - 68) * (isNarrow ? 0.43 : 0.46));
-  const rNom = maxR * 0.74;
-  const rScale = maxR * 0.012;
-  circleGeometry = {cx, cy, rNom, maxR};
-
-  // 极坐标转换核心公式: 0°置于正下方 (+90° / 6点钟方向)，顺时针方向角度递增
-  const degToRad = (deg) => (deg + 90.0) * Math.PI / 180.0;
-
-  // 顶部标题与坐标方向指引
-  ctx.fillStyle = '#f1f5f9';
-  ctx.font = '700 13px "Segoe UI", "Microsoft YaHei", sans-serif';
-  ctx.textAlign = 'left';
-  ctx.textBaseline = 'top';
-  ctx.fillText('⭕ 标准圆极坐标轨迹 (角向: 转臂 α / 径向波动: 摆杆 θ)', x0 + 16, y0 + 12);
-
-  ctx.fillStyle = '#64748b';
-  ctx.font = '600 11px Consolas, "Microsoft YaHei", monospace';
-  ctx.textAlign = 'right';
-  ctx.textBaseline = 'top';
-  ctx.fillText(isNarrow ? '↻ 0°正下方·顺时针(+)' : '↻ 0°在正下方 · 顺时针为正 (+)', x0 + w - 16, y0 + 12);
-
-  // 标称与容限环
-  const rings = [
-    { r: rNom - 15 * rScale, dash: [3, 3], color: 'rgba(148, 163, 184, 0.16)' },
-    { r: rNom,               dash: [],     color: 'rgba(56, 189, 248, 0.45)' },
-    { r: rNom + 15 * rScale, dash: [3, 3], color: 'rgba(148, 163, 184, 0.16)' },
-    { r: maxR,               dash: [],     color: 'rgba(148, 163, 184, 0.25)' }
-  ];
-
-  rings.forEach((rg, idx) => {
-    ctx.strokeStyle = rg.color;
-    ctx.lineWidth = (idx === 1) ? 1.8 : 1.0;
-    ctx.setLineDash(rg.dash);
-    ctx.beginPath();
-    ctx.arc(cx, cy, rg.r, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.setLineDash([]);
-  });
-
-  // 刻度线 (主刻度 45° 步长加长加亮，次刻度 15° 步长)
-  for (let a = -165; a <= 180; a += 15) {
-    const rad = degToRad(a);
-    const isMajor = (a % 45 === 0);
-    const tickLen = isMajor ? 10 : 6;
-    ctx.strokeStyle = isMajor ? 'rgba(148, 163, 184, 0.45)' : 'rgba(148, 163, 184, 0.2)';
-    ctx.lineWidth = isMajor ? 1.5 : 1.0;
-    ctx.beginPath();
-    ctx.moveTo(cx + (maxR - tickLen) * Math.cos(rad), cy + (maxR - tickLen) * Math.sin(rad));
-    ctx.lineTo(cx + maxR * Math.cos(rad), cy + maxR * Math.sin(rad));
-    ctx.stroke();
-  }
-
-  // 关键控制目标角度与彩色标识
-  const sineAmplitude = currentModeSlot === 3 ? (activeTraj.amplitudeDeg ?? 25) : Number(document.getElementById('mode3AmplitudeDeg')?.value || 25);
-  const keyAngles = [
-    { deg: 0,   label: '0° (基准)',                               color: 'rgba(56, 189, 248, 0.45)', textColor: '#38bdf8' },
-    { deg: 120, label: isNarrow ? '+120° (M1)' : '+120° (Mode 1)', color: 'rgba(16, 185, 129, 0.60)', textColor: '#34d399' },
-    { deg: 90,  label: '+90°',                                    color: 'rgba(148, 163, 184, 0.30)', textColor: '#94a3b8' },
-    { deg: -90, label: '-90°',                                    color: 'rgba(148, 163, 184, 0.30)', textColor: '#94a3b8' },
-    { deg: 180, label: '±180°',                                   color: 'rgba(148, 163, 184, 0.30)', textColor: '#94a3b8' }
-  ];
-  if (currentModeSlot === 3) {
-    keyAngles.push(
-      { deg: sineAmplitude, label: `+${sineAmplitude.toFixed(1)}°`, color: 'rgba(168, 85, 247, 0.50)', textColor: '#c084fc' },
-      { deg: -sineAmplitude, label: `-${sineAmplitude.toFixed(1)}°`, color: 'rgba(168, 85, 247, 0.50)', textColor: '#c084fc' }
-    );
-  } else if (currentModeSlot === 2) {
-    const m2T = activeTraj.targetDeg ?? 0;
-    keyAngles.push({ deg: m2T, label: `M2: ${formatDegrees(m2T)}`, color: 'rgba(56, 189, 248, 0.70)', textColor: '#38bdf8' });
-  }
-
-  keyAngles.forEach((ka) => {
-    const rad = degToRad(ka.deg);
-    const cosA = Math.cos(rad);
-    const sinA = Math.sin(rad);
-
-    // 导引虚线
-    ctx.strokeStyle = ka.color;
-    ctx.lineWidth = 1;
-    ctx.setLineDash([4, 4]);
-    ctx.beginPath();
-    ctx.moveTo(cx, cy);
-    ctx.lineTo(cx + maxR * cosA, cy + maxR * sinA);
-    ctx.stroke();
-    ctx.setLineDash([]);
-
-    // 智能文字防重叠对齐
-    let align = 'center';
-    let baseline = 'middle';
-    const radGap = 6;
-    const tx = cx + (maxR + radGap) * cosA;
-    const ty = cy + (maxR + radGap) * sinA;
-
-    if (cosA < -0.25) {
-      align = 'right';
-    } else if (cosA > 0.25) {
-      align = 'left';
-    } else {
-      align = 'center';
-    }
-
-    if (sinA > 0.4) {
-      baseline = 'top';
-    } else if (sinA < -0.4) {
-      baseline = 'bottom';
-    } else {
-      baseline = 'middle';
-    }
-
-    ctx.fillStyle = ka.textColor || '#94a3b8';
-    ctx.font = '600 11px Consolas, "Microsoft YaHei", monospace';
-    ctx.textAlign = align;
-    ctx.textBaseline = baseline;
-    ctx.fillText(ka.label, tx, ty);
-  });
-
-  const n = scopeData.length;
-  const last = n > 0 ? scopeData[n - 1] : { al_p: 0, th: 0, ref: 0, pwm: 0, locked: false };
-
-  // 目标位置引导标线 (含目标靶环)
-  const circleRef = computeCurrentRefDeg(Date.now() / 1000);
-  const visibleRef = Number.isFinite(circleRef) ? circleRef : (mode3CanControl() ? 0 : NaN);
-  if (Number.isFinite(visibleRef)) {
-    const refRad = degToRad(visibleRef);
-    const refX = cx + rNom * Math.cos(refRad);
-    const refY = cy + rNom * Math.sin(refRad);
-
-    ctx.strokeStyle = 'rgba(56, 189, 248, 0.65)';
-    ctx.lineWidth = 1.8;
-    ctx.setLineDash([6, 4]);
-    ctx.beginPath();
-    ctx.moveTo(cx, cy);
-    ctx.lineTo(refX, refY);
-    ctx.stroke();
-    ctx.setLineDash([]);
-
-    ctx.strokeStyle = '#38bdf8';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.arc(refX, refY, 8, 0, Math.PI * 2);
-    ctx.stroke();
-
-    ctx.fillStyle = 'rgba(56, 189, 248, 0.25)';
-    ctx.beginPath();
-    ctx.arc(refX, refY, 4, 0, Math.PI * 2);
-    ctx.fill();
-  }
-
-  // 历史运动轨迹渐变平滑淡出 (缩短至 ~2.0 秒快速消失)
-  const maxTail = circleTailPoints || 40;
-  if (n >= 2) {
-    const tailCount = Math.min(n, maxTail);
-    const startIdx = n - tailCount;
-    ctx.lineWidth = 2.4;
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
-    for (let i = startIdx; i < n - 1; i++) {
-      const d0 = scopeData[i];
-      const d1 = scopeData[i + 1];
-      const aRad0 = degToRad(d0.al_p);
-      const aRad1 = degToRad(d1.al_p);
-      const th0 = Math.max(-22, Math.min(22, d0.th));
-      const th1 = Math.max(-22, Math.min(22, d1.th));
-      const rPt0 = rNom + th0 * rScale;
-      const rPt1 = rNom + th1 * rScale;
-      const p0x = cx + rPt0 * Math.cos(aRad0);
-      const p0y = cy + rPt0 * Math.sin(aRad0);
-      const p1x = cx + rPt1 * Math.cos(aRad1);
-      const p1y = cy + rPt1 * Math.sin(aRad1);
-
-      // 非线性快速淡出: 历史轨迹平滑衰减，迅速消失无痕
-      const ratio = (i - startIdx + 1) / tailCount;
-      const alpha = Math.min(1.0, ratio * ratio * 0.92 + 0.06).toFixed(3);
-      ctx.strokeStyle = `rgba(251, 191, 36, ${alpha})`;
-      ctx.beginPath();
-      ctx.moveTo(p0x, p0y);
-      ctx.lineTo(p1x, p1y);
-      ctx.stroke();
-    }
-  }
-
-  // 当前转臂指针与摆杆质心
-  const curRad = degToRad(last.al_p);
-  const curThClamped = Math.max(-22, Math.min(22, last.th));
-  const curR = rNom + curThClamped * rScale;
-  const armNomX = cx + rNom * Math.cos(curRad);
-  const armNomY = cy + rNom * Math.sin(curRad);
-  const bobX = cx + curR * Math.cos(curRad);
-  const bobY = cy + curR * Math.sin(curRad);
-
-  // 转臂连杆 (自锁态为翡翠绿，运行态为琥珀黄)
-  ctx.strokeStyle = last.locked ? 'rgba(16, 185, 129, 0.9)' : 'rgba(251, 191, 36, 0.9)';
-  ctx.lineWidth = 3;
-  ctx.beginPath();
-  ctx.moveTo(cx, cy);
-  ctx.lineTo(armNomX, armNomY);
-  ctx.stroke();
-
-  // 中心枢轴
-  ctx.fillStyle = 'rgba(148, 163, 184, 0.25)';
-  ctx.beginPath();
-  ctx.arc(cx, cy, 8, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = '#f8fafc';
-  ctx.beginPath();
-  ctx.arc(cx, cy, 4, 0, Math.PI * 2);
-  ctx.fill();
-
-  // 摆杆质心 Bob
-  ctx.fillStyle = last.locked ? '#10b981' : '#fbbf24';
-  ctx.strokeStyle = '#ffffff';
-  ctx.lineWidth = 1.5;
-  ctx.beginPath();
-  ctx.arc(bobX, bobY, 6.5, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.stroke();
-
-  // 悬停光标角度测量提示
-  if (hoverMouseX !== null && hoverMouseY !== null) {
-    const hx = hoverMouseX;
-    const hy = hoverMouseY;
-    if (hx >= x0 && hx <= x0 + w && hy >= y0 && hy <= y0 + h) {
-      const dx = hx - cx;
-      const dy = hy - cy;
-      const dist = Math.hypot(dx, dy);
-      if (dist >= 15 && dist <= maxR + 18) {
-        const phiDeg = Math.atan2(dy, dx) * 180.0 / Math.PI;
-        let hoverDeg = phiDeg - 90.0;
-        while (hoverDeg > 180.0) hoverDeg -= 360.0;
-        while (hoverDeg < -180.0) hoverDeg += 360.0;
-
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.35)';
-        ctx.lineWidth = 1;
-        ctx.setLineDash([3, 3]);
+        // Target dashed line + interactive amber handle
+        const ta = degToCanvasRad(tgtDeg);
+        const tx = cx + Math.cos(ta) * r;
+        const ty = cy + Math.sin(ta) * r;
+        ctx.save();
+        ctx.setLineDash([4, 4]);
         ctx.beginPath();
         ctx.moveTo(cx, cy);
-        ctx.lineTo(cx + maxR * Math.cos(phiDeg * Math.PI / 180.0), cy + maxR * Math.sin(phiDeg * Math.PI / 180.0));
+        ctx.lineTo(tx, ty);
+        ctx.strokeStyle = "rgba(251, 191, 36, 0.7)";
+        ctx.lineWidth = 2;
         ctx.stroke();
-        ctx.setLineDash([]);
+        ctx.restore();
 
-        const tip = `光标方位: ${hoverDeg >= 0 ? '+' : ''}${hoverDeg.toFixed(1)}°`;
-        ctx.font = '11px Consolas, monospace';
-        const tw = ctx.measureText(tip).width + 16;
-        const tx = Math.min(x0 + w - tw - 10, Math.max(x0 + 10, hx + 12));
-        const ty = Math.min(y0 + h - 35, Math.max(y0 + 35, hy - 14));
-        ctx.fillStyle = 'rgba(15, 20, 32, 0.92)';
-        ctx.strokeStyle = 'rgba(56, 189, 248, 0.6)';
-        ctx.lineWidth = 1;
-        ctx.fillRect(tx, ty, tw, 22);
-        ctx.strokeRect(tx, ty, tw, 22);
-        ctx.fillStyle = '#f8fafc';
-        ctx.textAlign = 'left';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(tip, tx + 8, ty + 11);
+        ctx.beginPath();
+        ctx.arc(tx, ty, 8, 0, Math.PI * 2);
+        ctx.fillStyle = "#fbbf24";
+        ctx.fill();
+        ctx.strokeStyle = "#0b0f17";
+        ctx.lineWidth = 2;
+        ctx.stroke();
+
+        // Live arm needle (emerald/cyan)
+        const aa = degToCanvasRad(alphaDeg);
+        const ax = cx + Math.cos(aa) * (r - 12);
+        const ay = cy + Math.sin(aa) * (r - 12);
+        ctx.beginPath();
+        ctx.moveTo(cx, cy);
+        ctx.lineTo(ax, ay);
+        ctx.strokeStyle = "#38bdf8";
+        ctx.lineWidth = 4;
+        ctx.lineCap = "round";
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.arc(ax, ay, 5, 0, Math.PI * 2);
+        ctx.fillStyle = "#10b981";
+        ctx.fill();
+
+        // Small upright pendulum angle mini-indicator near center hub
+        const pRad = ((Math.max(-45, Math.min(45, thetaDeg)) - 90) * Math.PI) / 180.0;
+        ctx.beginPath();
+        ctx.moveTo(cx, cy);
+        ctx.lineTo(cx + Math.cos(pRad) * 26, cy + Math.sin(pRad) * 26);
+        ctx.strokeStyle = Math.abs(thetaDeg) <= 6 ? "#10b981" : "#f43f5e";
+        ctx.lineWidth = 2.5;
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.arc(cx, cy, 6, 0, Math.PI * 2);
+        ctx.fillStyle = "#f8fafc";
+        ctx.fill();
       }
-    }
-  }
 
-  // 底部状态栏读数
-  const err = last.al_p - last.ref;
-  ctx.fillStyle = '#94a3b8';
-  ctx.font = '12px Consolas, "Microsoft YaHei", monospace';
-  ctx.textAlign = 'left';
-  ctx.textBaseline = 'bottom';
-  const lockStatus = last.locked ? '  |  状态: 🔒自锁达成' : '';
-  const refStr = Number.isFinite(last.ref) ? formatDegrees(last.ref, 1) : '--';
-  const errStr = Number.isFinite(err) ? formatDegrees(err) : '--';
-  const statusLine = isNarrow
-    ? `α: ${last.al_p >= 0 ? '+' : ''}${last.al_p.toFixed(1)}° | Ref: ${refStr} | θ: ${last.th >= 0 ? '+' : ''}${last.th.toFixed(1)}°`
-    : `转臂 α: ${last.al_p >= 0 ? '+' : ''}${last.al_p.toFixed(2)}°  |  显示参考: ${refStr} (对齐差 ${errStr})  |  摆杆 θ: ${last.th >= 0 ? '+' : ''}${last.th.toFixed(1)}°${lockStatus}`;
-  ctx.fillText(statusLine, x0 + 16, y0 + h - 12);
-}
+      function resizeScopeCanvas() {
+        const dpr = window.devicePixelRatio || 1;
+        const rect = el.scopeWrap.getBoundingClientRect();
+        const w = Math.max(300, Math.floor(rect.width * dpr));
+        const h = Math.max(320, Math.floor(rect.height * dpr));
+        if (el.scopeCanvas.width !== w || el.scopeCanvas.height !== h) {
+          el.scopeCanvas.width = w;
+          el.scopeCanvas.height = h;
+        }
+      }
 
-function onSpanChange() {
-  maxPoints = parseInt(document.getElementById('scopeSpanSelect').value, 10) || 400;
-  if (scopeData.length > maxPoints) {
-    scopeData.splice(0, scopeData.length - maxPoints);
-  }
-  requestScopeRedraw();
-}
+      function getWindowIndices(winSec) {
+        const n = RING.count;
+        if (n === 0) return { startOffset: 0, len: 0, tMax: 0, tMin: -winSec };
+        const oldestIdx = RING.count < MAX_SAMPLES ? 0 : RING.head;
+        const newestIdx = (RING.head - 1 + MAX_SAMPLES) % MAX_SAMPLES;
+        const tMax = RING.t[newestIdx];
+        const tMin = tMax - winSec;
 
-function onCircleTailChange() {
-  const sel = document.getElementById('circleTailSelect');
-  if (sel) {
-    circleTailPoints = parseInt(sel.value, 10) || 40;
-  }
-  requestScopeRedraw();
-}
+        // Walk backward linearly or binary-like; n <= 16000 is tiny (<0.05ms in JS).
+        let len = 0;
+        while (len < n) {
+          const idx = (RING.head - 1 - len + MAX_SAMPLES) % MAX_SAMPLES;
+          if (RING.t[idx] < tMin) break;
+          len += 1;
+        }
+        return { startOffset: (RING.head - len + MAX_SAMPLES) % MAX_SAMPLES, len, tMax, tMin };
+      }
 
-function toggleScopePause() {
-  scopePaused = !scopePaused;
-  document.getElementById('btnPauseScope').textContent = scopePaused ? '▶ 继续' : '⏸ 暂停';
-  requestScopeRedraw();
-}
+      function drawLaneSeries(ctx, box, startOffset, len, tMin, winSec, minY, maxY, getter, color, dashed = false) {
+        if (len === 0) return;
+        const { x, y, w, h } = box;
+        const spanY = Math.max(1e-6, maxY - minY);
+        const yOf = (v) => y + h - ((v - minY) / spanY) * h;
+        const xOf = (t) => x + ((t - tMin) / winSec) * w;
 
-function clearScope() {
-  scopeData = [];
-  currentSmoothedArmRange = 45;
-  requestScopeRedraw();
-}
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(x, y, w, h);
+        ctx.clip();
+        if (dashed) ctx.setLineDash([6, 4]);
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
 
-// =============================================================================
-// 7. 串口连接与参数/指令下发
-// =============================================================================
-function populatePorts(ports, activePort) {
-  const sel = document.getElementById('portSelect');
-  sel.innerHTML = '';
-  if (!ports || ports.length === 0) {
-    const opt = document.createElement('option');
-    opt.value = '';
-    opt.textContent = '无可用串口';
-    sel.appendChild(opt);
-    return;
-  }
-  ports.forEach((p) => {
-    const opt = document.createElement('option');
-    opt.value = p.device || p;
-    opt.textContent = p.label || p;
-    if ((p.device || p) === activePort) opt.selected = true;
-    sel.appendChild(opt);
-  });
-}
+        if (len <= w * 1.5) {
+          for (let i = 0; i < len; i++) {
+            const idx = (startOffset + i) % MAX_SAMPLES;
+            const px = xOf(RING.t[idx]);
+            const py = yOf(getter(idx));
+            if (i === 0) ctx.moveTo(px, py);
+            else ctx.lineTo(px, py);
+          }
+        } else {
+          // Per-pixel-column min/max envelope preserves sharp glitches at 1000Hz without freezing.
+          const cols = Math.max(1, Math.floor(w));
+          let curCol = -1;
+          let colMin = Infinity;
+          let colMax = -Infinity;
+          let firstMove = true;
+          for (let i = 0; i < len; i++) {
+            const idx = (startOffset + i) % MAX_SAMPLES;
+            const c = Math.max(0, Math.min(cols - 1, Math.floor(((RING.t[idx] - tMin) / winSec) * cols)));
+            const v = getter(idx);
+            if (c !== curCol) {
+              if (curCol >= 0) {
+                const px = x + curCol;
+                if (firstMove) {
+                  ctx.moveTo(px, yOf(colMin));
+                  firstMove = false;
+                } else {
+                  ctx.lineTo(px, yOf(colMin));
+                }
+                ctx.lineTo(px, yOf(colMax));
+              }
+              curCol = c;
+              colMin = v;
+              colMax = v;
+            } else {
+              if (v < colMin) colMin = v;
+              if (v > colMax) colMax = v;
+            }
+          }
+          if (curCol >= 0) {
+            const px = x + curCol;
+            ctx.lineTo(px, yOf(colMin));
+            ctx.lineTo(px, yOf(colMax));
+          }
+        }
 
-function setConnState(connected, portName) {
-  isConnected = !!connected;
-  if (!isConnected) { boardSnapshot = null; lastBoardAt = 0; applyTrajectoryState(null); }
-  updateSyncBadge();
-  const led = document.getElementById('connLed');
-  const btn = document.getElementById('btnConnect');
-  if (isConnected) {
-    led.className = 'status-led online';
-    btn.textContent = `断开连接 (${portName || ''})`;
-    btn.className = 'btn';
-  } else {
-    led.className = 'status-led';
-    btn.textContent = '连接板卡串口';
-    btn.className = 'btn btn-primary';
-  }
-}
+        ctx.stroke();
+        ctx.restore();
+      }
 
-async function refreshPorts() {
-  const res = await fetch('/api/status');
-  const data = await res.json();
-  populatePorts(data.ports || [], data.port || '');
-  setStatus(`扫描到 ${(data.ports || []).length} 个串口设备`);
-}
+      function drawScope() {
+        resizeScopeCanvas();
+        const c = el.scopeCanvas;
+        const ctx = c.getContext("2d");
+        const dpr = window.devicePixelRatio || 1;
+        const W = c.width;
+        const H = c.height;
 
-async function toggleConnect() {
-  const port = document.getElementById('portSelect').value;
-  const baud = parseInt(document.getElementById('baudSelect').value, 10) || 115200;
-  const action = isConnected ? 'disconnect' : 'connect';
-  const res = await fetch('/api/connect', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ action, port, baud })
-  });
-  const data = await res.json();
-  setConnState(data.connected, data.port);
-  setStatus(data.msg || '');
-}
+        ctx.fillStyle = "#090d14";
+        ctx.fillRect(0, 0, W, H);
 
-async function sendCharCmd(ch) {
-  const isTargetStep = ch.toUpperCase() === 'Z' && currentModeSlot === 2;
-  if (isTargetStep && trajectoryBusy) return;
-  if (isTargetStep) {
-    trajectoryBusy = true;
-    document.getElementById('btnMode2Step').disabled = true;
-  }
-  try {
-    const res = await fetch('/api/cmd', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ cmd: ch })
-    });
-    const data = await res.json();
-    if (data.ok) {
-      if (data.trajectory) applyTrajectoryState(data.trajectory);
-      boardPending = true;
-      lastCommandAt = Date.now() / 1000;
-      updateSyncBadge();
-    }
-    if (data.msg) setStatus(data.msg);
-    return data;
-  } catch (err) {
-    setStatus(`指令发送失败：${err.message}`);
-    return { ok: false };
-  } finally {
-    if (isTargetStep) {
-      trajectoryBusy = false;
-      document.getElementById('btnMode2Step').disabled = currentModeSlot !== 2;
-    }
-  }
-}
+        const padL = Math.round(58 * dpr);
+        const padR = Math.round(14 * dpr);
+        const padT = Math.round(12 * dpr);
+        const padB = Math.round(22 * dpr);
+        const gap = Math.round(16 * dpr);
+        const plotW = Math.max(50, W - padL - padR);
+        const totalH = Math.max(120, H - padT - padB - 2 * gap);
+        const laneH = Math.floor(totalH / 3);
 
-async function queryHardwareParams() {
-  await sendCharCmd('P');
-  setTimeout(() => sendCharCmd('U'), 100);
-  setTimeout(() => sendCharCmd('V'), 200);
-}
+        const lanes = [
+          { title: "Pendulum θ (deg)", x: padL, y: padT, w: plotW, h: laneH },
+          { title: "Arm α vs Target (deg)", x: padL, y: padT + laneH + gap, w: plotW, h: laneH },
+          { title: "Motor PWM ([-14,+14] Stiction Lock)", x: padL, y: padT + 2 * (laneH + gap), w: plotW, h: laneH },
+        ];
 
-async function resetHardwareParams() {
-  const result = await sendCharCmd('R');
-  if (!result.ok) return;
-  paramsDirty = false;
-  setTimeout(() => queryHardwareParams(), 150);
-}
+        const winSec = appState.winSec;
+        const { startOffset, len, tMax, tMin } = getWindowIndices(winSec);
 
-function formatPhys(key, val) {
-  const v = Number(val);
-  if (['K1', 'K2', 'K3', 'K4_min', 'K4_max'].includes(key)) {
-    const unit = (key === 'K1' || key === 'K3') ? 'V/rad' : 'V/(rad/s)';
-    return `${(v / 1024.0).toFixed(3)} ${unit}`;
-  } else if (key === 'KICK') {
-    return `${(v / 65536.0).toFixed(2)} rad/s²`;
-  } else if (key === 'ZERO') {
-    const deg = (v - 3196) * (360 / 4096);
-    return `${v} (${deg >= 0 ? '+' : ''}${deg.toFixed(2)}°)`;
-  }
-  return String(v);
-}
+        // Compute dynamic Y bounds cleanly across visible window
+        let thAbs = 12;
+        let alMin = -30, alMax = 30;
+        let pwmAbs = 60;
+        if (len > 0) {
+          alMin = Infinity;
+          alMax = -Infinity;
+          for (let i = 0; i < len; i++) {
+            const idx = (startOffset + i) % MAX_SAMPLES;
+            const th = Math.abs(RING.th[idx]);
+            if (th > thAbs) thAbs = th;
+            const al = RING.al[idx];
+            const tg = RING.tg[idx];
+            if (al < alMin) alMin = al;
+            if (tg < alMin) alMin = tg;
+            if (al > alMax) alMax = al;
+            if (tg > alMax) alMax = tg;
+            const pAbs = Math.abs(RING.pwm[idx]);
+            if (pAbs > pwmAbs) pwmAbs = pAbs;
+          }
+          thAbs = Math.ceil(thAbs * 1.15);
+          const alPad = Math.max(10, (alMax - alMin) * 0.15);
+          alMin = Math.floor(alMin - alPad);
+          alMax = Math.ceil(alMax + alPad);
+        }
 
-function updateAllParamUI() {
-  ['K1', 'K2', 'K3', 'K4_min', 'K4_max', 'KICK'].forEach((k) => {
-    const v = currentParams[k];
-    const rng = document.getElementById(`rng_${k}`);
-    const num = document.getElementById(`num_${k}`);
-    const phy = document.getElementById(`phys_${k}`);
-    if (rng) rng.value = v;
-    if (num) num.value = v;
-    if (phy) phy.textContent = formatPhys(k, v);
-  });
-  const z = currentParams.ZERO ?? 3196;
-  document.getElementById('rng_ZERO').value = z;
-  document.getElementById('num_ZERO').value = z;
-  document.getElementById('zeroPhysLbl').textContent = formatPhys('ZERO', z);
-}
+        const pwmBound =
+          appState.pwmScale === "1000" ? 1000 :
+          appState.pwmScale === "100" ? 100 :
+          Math.min(1000, Math.ceil(pwmAbs * 1.15));
 
-function onParamChange(key, val, immediate = false) {
-  const v = parseInt(val, 10);
-  if (isNaN(v)) return;
-  paramsDirty = true;
-  currentParams[key] = v;
-  document.getElementById(`rng_${key}`).value = v;
-  document.getElementById(`num_${key}`).value = v;
-  document.getElementById(`phys_${key}`).textContent = formatPhys(key, v);
-  if (document.getElementById('chkLiveSync').checked) {
-    scheduleLiveSync(immediate);
-  }
-}
+        const bounds = [
+          [-thAbs, thAbs],
+          [alMin, alMax],
+          [-pwmBound, pwmBound],
+        ];
 
-function stepParam(key, delta) {
-  const cur = parseInt(currentParams[key] || 0, 10);
-  onParamChange(key, cur + delta, true);
-}
+        ctx.font = `${Math.round(10.5 * dpr)}px JetBrains Mono, monospace`;
+        for (let k = 0; k < 3; k++) {
+          const b = lanes[k];
+          const [minY, maxY] = bounds[k];
 
-function applyPreset(name) {
-  if (!PRESETS[name]) return;
-  paramsDirty = true;
-  currentParams = Object.assign({}, PRESETS[name]);
-  updateAllParamUI();
-  if (document.getElementById('chkLiveSync').checked) {
-    applyAllParams(false);
-  } else {
-    setStatus(`已载入预设方案 [${name}]`);
-  }
-}
+          ctx.fillStyle = "#0e1522";
+          ctx.fillRect(b.x, b.y, b.w, b.h);
+          ctx.strokeStyle = "#1f2a3e";
+          ctx.lineWidth = 1;
+          ctx.strokeRect(b.x, b.y, b.w, b.h);
 
-function scheduleLiveSync(immediate = false) {
-  if (liveSyncTimer) clearTimeout(liveSyncTimer);
-  if (immediate) {
-    applyAllParams(true);
-  } else {
-    liveSyncTimer = setTimeout(() => applyAllParams(true), 90);
-  }
-}
+          // Horizontal 0-line
+          if (minY < 0 && maxY > 0) {
+            const y0 = b.y + b.h - ((0 - minY) / (maxY - minY)) * b.h;
+            ctx.beginPath();
+            ctx.moveTo(b.x, y0);
+            ctx.lineTo(b.x + b.w, y0);
+            ctx.strokeStyle = "#2d3b55";
+            ctx.stroke();
+          }
 
-async function applyAllParams(silent = false) {
-  const res = await fetch('/api/params', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(currentParams)
-  });
-  const data = await res.json();
-  if (data.ok) { paramsDirty = false; boardPending = true; lastCommandAt = Date.now() / 1000; updateSyncBadge(); }
-  if (!silent && data.msg) setStatus(data.msg);
-}
+          // Vertical grid divisions
+          for (let g = 1; g < 5; g++) {
+            const gx = b.x + (b.w * g) / 5;
+            ctx.beginPath();
+            ctx.moveTo(gx, b.y);
+            ctx.lineTo(gx, b.y + b.h);
+            ctx.strokeStyle = "#172031";
+            ctx.stroke();
+          }
 
-async function onZeroInput(val, immediate = false) {
-  const v = Math.max(0, Math.min(4095, parseInt(val, 10) || 3196));
-  paramsDirty = true;
-  currentParams.ZERO = v;
-  document.getElementById('rng_ZERO').value = v;
-  document.getElementById('num_ZERO').value = v;
-  document.getElementById('zeroPhysLbl').textContent = formatPhys('ZERO', v);
+          // Highlight stiction lock zone [-14, +14] in PWM lane
+          if (k === 2) {
+            const yTop = b.y + b.h - ((STICTION_LIM - minY) / (maxY - minY)) * b.h;
+            const yBot = b.y + b.h - ((-STICTION_LIM - minY) / (maxY - minY)) * b.h;
+            ctx.fillStyle = "rgba(16, 185, 129, 0.16)";
+            ctx.fillRect(b.x, yTop, b.w, Math.max(2, yBot - yTop));
+            ctx.strokeStyle = "rgba(16, 185, 129, 0.5)";
+            ctx.beginPath();
+            ctx.moveTo(b.x, yTop);
+            ctx.lineTo(b.x + b.w, yTop);
+            ctx.moveTo(b.x, yBot);
+            ctx.lineTo(b.x + b.w, yBot);
+            ctx.stroke();
+          }
 
-  if (immediate || document.getElementById('chkLiveSync').checked) {
-    const res = await fetch('/api/zero', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ zero: v })
-    });
-    const data = await res.json();
-    if (data.ok) { paramsDirty = false; boardPending = true; lastCommandAt = Date.now() / 1000; updateSyncBadge(); }
-    if (data.msg) setStatus(data.msg);
-  }
-}
+          // Y-axis ticks & lane label
+          ctx.fillStyle = "#8b9bb4";
+          ctx.textAlign = "right";
+          ctx.textBaseline = "top";
+          ctx.fillText(String(maxY), b.x - 6 * dpr, b.y + 2 * dpr);
+          ctx.textBaseline = "bottom";
+          ctx.fillText(String(minY), b.x - 6 * dpr, b.y + b.h - 2 * dpr);
 
-function nudgeZero(delta) {
-  onZeroInput((currentParams.ZERO || 3196) + delta, true);
-}
+          ctx.textAlign = "left";
+          ctx.textBaseline = "top";
+          ctx.fillStyle = "#94a3b8";
+          ctx.fillText(b.title, b.x + 8 * dpr, b.y + 5 * dpr);
+        }
 
-function captureAdcAsZero() {
-  onZeroInput(latestRawAdc, true);
-}
+        if (len > 0) {
+          drawLaneSeries(ctx, lanes[0], startOffset, len, tMin, winSec, bounds[0][0], bounds[0][1], (i) => RING.th[i], "#38bdf8", false);
+          drawLaneSeries(ctx, lanes[1], startOffset, len, tMin, winSec, bounds[1][0], bounds[1][1], (i) => RING.al[i], "#10b981", false);
+          drawLaneSeries(ctx, lanes[1], startOffset, len, tMin, winSec, bounds[1][0], bounds[1][1], (i) => RING.tg[i], "#fbbf24", true);
+          drawLaneSeries(ctx, lanes[2], startOffset, len, tMin, winSec, bounds[2][0], bounds[2][1], (i) => RING.pwm[i], "#f43f5e", false);
+        }
 
-async function sendCustomTraj() {
-  const mode = Number(document.getElementById('trajModeSel').value);
-  const target = mode === 1 ? 120 : mode === 0 ? 0 : document.getElementById('trajTargetDeg').valueAsNumber;
-  if (mode === 2 && target < 0) { setStatus('正弦振幅须为 0°～360°'); return; }
-  const ok = await submitTrajectory(mode, target, mode === 2 ? 5000 : 1024);
-  if (ok) { document.getElementById('trajModeSel').dataset.dirty = '0'; document.getElementById('trajTargetDeg').dataset.dirty = '0'; }
-}
+        // Bottom time axis labels
+        ctx.fillStyle = "#64748b";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "top";
+        const bLast = lanes[2];
+        for (let g = 0; g <= 5; g++) {
+          const frac = g / 5;
+          const tx = bLast.x + bLast.w * frac;
+          const tLabel = `-${(winSec * (1 - frac)).toFixed(1)}s`;
+          ctx.fillText(g === 5 ? "now" : tLabel, tx, bLast.y + bLast.h + 5 * dpr);
+        }
+      }
 
-async function onTrimChange(val, sendNow) {
-  const v = Math.max(-50, Math.min(50, parseInt(val, 10) || 0));
-  const tgt = 347 + v;
-  // Applied target is updated exclusively by board readback.
-  if (sendNow) {
-    const res = await fetch('/api/m1_trim', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ trim_pulses: v })
-    });
-    const data = await res.json();
-    if (data.msg) setStatus(data.msg);
-  }
-}
+      function renderLoop() {
+        drawDial();
+        drawScope();
+        requestAnimationFrame(renderLoop);
+      }
 
-async function sendCalBias() {
-  const en = document.getElementById('chkCalEn').checked;
-  const bias = Math.max(-128, Math.min(127, parseInt(document.getElementById('num_CAL_BIAS').value, 10) || 0));
-  const res = await fetch('/api/cal_bias', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ enable: en, bias })
-  });
-  const data = await res.json();
-  if (data.msg) setStatus(data.msg);
-}
+      // Wire events
+      el.btnRefreshPorts.addEventListener("click", refreshPorts);
+      el.btnConnect.addEventListener("click", async () => {
+        if (appState.connected) {
+          const res = await apiPost("/api/disconnect");
+          if (res.status) updateStatusUi(res.status);
+        } else {
+          const res = await apiPost("/api/connect", {
+            port: el.portSelect.value || "COM8",
+            baud: Number(el.baudSelect.value || 2000000),
+          });
+          if (!res.ok) {
+            alert("Connect failed: " + (res.error || "Unknown error"));
+          } else if (res.status) {
+            updateStatusUi(res.status);
+          }
+        }
+      });
 
-async function saveLocalConfig() {
-  const res = await fetch('/api/save_config', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(currentParams)
-  });
-  const data = await res.json();
-  if (data.msg) setStatus(data.msg);
-}
+      el.btnStart.addEventListener("click", () => sendCmd("start"));
+      el.btnStop.addEventListener("click", () => sendCmd("stop"));
+      el.btnZero.addEventListener("click", () => sendCmd("zero"));
+      el.btnCalib.addEventListener("click", () => sendCmd("calib"));
 
-function exportCsv() {
-  window.location.href = '/api/export_csv';
-}
+      el.btnSetTarget.addEventListener("click", () => sendTarget(el.targetInput.value, true));
+      el.targetInput.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") sendTarget(el.targetInput.value, true);
+      });
+      el.targetSlider.addEventListener("input", () => sendTarget(el.targetSlider.value, false));
+      el.targetSlider.addEventListener("change", () => sendTarget(el.targetSlider.value, true));
 
-function appendConsoleLine(line) {
-  const log = document.getElementById('consoleLog');
-  if (!log) return;
-  const div = document.createElement('div');
-  div.textContent = line;
-  if (line.startsWith('[PARAMS]') || line.startsWith('[M1TRIM]')) {
-    div.style.color = '#fbbf24';
-    div.style.fontWeight = 'bold';
-  } else if (line.startsWith('[TX]')) {
-    div.style.color = '#38bdf8';
-  }
-  log.appendChild(div);
-  while (log.childNodes.length > 250) {
-    log.removeChild(log.firstChild);
-  }
-  if (document.getElementById('chkAutoScroll').checked) {
-    log.scrollTop = log.scrollHeight;
-  }
-}
+      document.querySelectorAll(".preset-btn").forEach((btn) => {
+        btn.addEventListener("click", () => sendTarget(btn.dataset.deg, true));
+      });
 
-function clearConsole() {
-  document.getElementById('consoleLog').innerHTML = '';
-}
+      el.dialCanvas.addEventListener("pointerdown", (ev) => {
+        appState.draggingDial = true;
+        el.dialCanvas.setPointerCapture(ev.pointerId);
+        sendTarget(pointerToDeg(ev.clientX, ev.clientY), true);
+      });
+      el.dialCanvas.addEventListener("pointermove", (ev) => {
+        if (!appState.draggingDial) return;
+        sendTarget(pointerToDeg(ev.clientX, ev.clientY), false);
+      });
+      const endDrag = (ev) => {
+        if (!appState.draggingDial) return;
+        appState.draggingDial = false;
+        sendTarget(pointerToDeg(ev.clientX, ev.clientY), true);
+      };
+      el.dialCanvas.addEventListener("pointerup", endDrag);
+      el.dialCanvas.addEventListener("pointercancel", endDrag);
 
-function sendCustomAscii() {
-  const inp = document.getElementById('customAsciiInput');
-  const v = inp.value.trim();
-  if (!v) return;
-  sendCharCmd(v[0]);
-  inp.value = '';
-}
+      el.winSecSelect.addEventListener("change", () => {
+        appState.winSec = Number(el.winSecSelect.value) || 5;
+      });
+      el.pwmScaleSelect.addEventListener("change", () => {
+        appState.pwmScale = el.pwmScaleSelect.value;
+      });
+      el.btnPause.addEventListener("click", () => {
+        appState.paused = !appState.paused;
+        el.btnPause.textContent = appState.paused ? "Resume" : "Pause";
+        el.btnPause.className = appState.paused ? "btn-primary" : "";
+      });
+      el.btnClear.addEventListener("click", async () => {
+        clearRing();
+        await apiPost("/api/clear");
+      });
+      el.btnCsv.addEventListener("click", () => {
+        window.location.href = "/api/export_csv";
+      });
 
-function setStatus(msg) {
-  document.getElementById('statusText').textContent = msg;
-}
-</script>
+      function startSse() {
+        const es = new EventSource("/api/stream");
+        es.onmessage = (ev) => {
+          try {
+            const msg = JSON.parse(ev.data);
+            if (msg.status) updateStatusUi(msg.status);
+            if (!appState.paused && Array.isArray(msg.samples)) {
+              for (const s of msg.samples) {
+                pushSample(s);
+              }
+            }
+          } catch (err) {
+            console.error("SSE parse error:", err);
+          }
+        };
+      }
+
+      refreshPorts();
+      startSse();
+      requestAnimationFrame(renderLoop);
+    })();
+  </script>
 </body>
 </html>
