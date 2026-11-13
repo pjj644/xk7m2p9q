@@ -164,8 +164,9 @@ class FurutaTorchEnv:
         domain_rand: bool = True,
         quantize_sensors: bool = True,
         use_hw_fric_comp: bool = True,
-        deadzone_rad: float = 0.0,  # 默认关闭外置死区，将完整原始误差直接送入 x2 与 x4 精细通道 (与硬件 nn_state_preproc.v 100% 对齐)
+        deadzone_rad: float = 0.006,  # 硬件真实 1 脉冲级微死区 (约 0.35° = 0.006 rad，消除单脉冲边沿极限环)
         ode_method: str = "heun",   # "heun" (2-substep Heun, 提速 5 倍且精度相差仅 0.002°) 或 "rk4"
+        max_zero_bias_rad: float = 0.004, # 传感器残余零位微偏扰动上限 (约 ±0.23° ~ ±0.35°)
     ):
         self.batch_size = batch_size
         self.device = torch.device(device)
@@ -174,6 +175,7 @@ class FurutaTorchEnv:
         self.use_hw_fric_comp = use_hw_fric_comp
         self.deadzone_rad = deadzone_rad
         self.ode_method = ode_method
+        self.max_zero_bias_rad = max_zero_bias_rad
 
         # 实机辨识校准物理参数 (对齐 Gowin/scratch/mode2_control/predict_closed_loop_model_20261104.json 实测辨识值):
         # 1. 考虑 1:20 减速箱折算转子惯量后 J1_eff = 0.0022 kg*m^2, 摆杆绕轴惯量 Jp = 0.000705 kg*m^2
@@ -212,6 +214,7 @@ class FurutaTorchEnv:
         self,
         init_state: Optional[torch.Tensor] = None,
         target_alpha: Optional[torch.Tensor] = None,
+        docking_ratio: float = 0.0,
     ) -> Dict[str, torch.Tensor]:
         B = self.batch_size
         dev = self.device
@@ -231,37 +234,60 @@ class FurutaTorchEnv:
             dtheta_small = torch.empty(B, device=dev).uniform_(-0.6, 0.6)
             dtheta_large = torch.empty(B, device=dev).uniform_(-2.2, 2.2)
             dtheta0 = is_capture * dtheta_large + (1.0 - is_capture) * dtheta_small
+
+            # 相平面相干进站微流形初态采样 (Phase-Coherent Docking-Entry Initialization)
+            if docking_ratio > 0.0:
+                is_dock = (torch.rand(B, device=dev) < docking_ratio).float()
+                dock_alpha = torch.empty(B, device=dev).uniform_(-0.14, 0.14)  # ±8.0° 进站走廊
+                v_des0 = -0.90 * torch.tanh(2.0 * dock_alpha)
+                dock_dalpha = v_des0 + torch.empty(B, device=dev).uniform_(-0.06, 0.06)
+                theta_ref0 = -0.040 * torch.tanh(0.25 * dock_alpha + 1.20 * dock_dalpha)
+                dock_theta = theta_ref0 + torch.empty(B, device=dev).uniform_(-0.008, 0.008)
+                dock_dtheta = torch.empty(B, device=dev).uniform_(-0.15, 0.15)
+                alpha0 = is_dock * dock_alpha + (1.0 - is_dock) * alpha0
+                dalpha0 = is_dock * dock_dalpha + (1.0 - is_dock) * dalpha0
+                theta0 = is_dock * dock_theta + (1.0 - is_dock) * theta0
+                dtheta0 = is_dock * dock_dtheta + (1.0 - is_dock) * dtheta0
+
             self.state = torch.stack([alpha0, dalpha0, theta0, dtheta0], dim=-1)
 
         if target_alpha is not None:
             self.target_alpha = target_alpha.to(dev).clone()
         else:
-            # 覆盖 Mode 0 (0°), Mode 1 (+120° = 2.094 rad), Mode 2 任意角度 (-180° ~ +180°)
-            mode_draw = torch.rand(B, device=dev)
-            tgt_zero = torch.zeros(B, device=dev)
-            tgt_step = torch.empty(B, device=dev).uniform_(-2.2, 2.2)
-            # 25% 从当前位置附近小步进 (<15°)，练习精准进站静摩擦锁死; 25% 0°保持; 50% 大跨度阶跃
-            tgt_near = self.state[:, 0] + torch.empty(B, device=dev).uniform_(-0.25, 0.25)
-            self.target_alpha = torch.where(
-                mode_draw < 0.25,
-                tgt_zero,
-                torch.where(mode_draw < 0.50, tgt_near, tgt_step),
-            )
+            if docking_ratio > 0.0:
+                self.target_alpha = torch.zeros(B, device=dev)
+            else:
+                # 覆盖 Mode 0 (0°), Mode 1 (+120° = 2.094 rad), Mode 2 任意角度 (-180° ~ +180°)
+                mode_draw = torch.rand(B, device=dev)
+                tgt_zero = torch.zeros(B, device=dev)
+                tgt_step = torch.empty(B, device=dev).uniform_(-2.2, 2.2)
+                # 25% 从当前位置附近小步进 (<15°)，练习精准进站静摩擦锁死; 25% 0°保持; 50% 大跨度阶跃
+                tgt_near = self.state[:, 0] + torch.empty(B, device=dev).uniform_(-0.25, 0.25)
+                self.target_alpha = torch.where(
+                    mode_draw < 0.25,
+                    tgt_zero,
+                    torch.where(mode_draw < 0.50, tgt_near, tgt_step),
+                )
 
         # 域随机化参数 (Domain Randomization: 覆盖实机 50~60 PWM 静摩擦死区与线缆零漂)
         if self.domain_rand:
-            self.motor_gain_scale = torch.empty(B, device=dev).uniform_(0.85, 1.25)
+            self.motor_gain_scale = torch.empty(B, device=dev).uniform_(0.85, 1.15)
             self.b1 = self.b1_nom * torch.empty(B, device=dev).uniform_(0.7, 1.4)
             self.tau_c = self.tau_c_nom * torch.empty(B, device=dev).uniform_(0.7, 1.4)
+            # 正反转非对称摩擦力矩 (模拟换向器电刷与齿轮偏载)
+            self.tau_c_pos = self.tau_c * torch.empty(B, device=dev).uniform_(0.88, 1.12)
+            self.tau_c_neg = self.tau_c * torch.empty(B, device=dev).uniform_(0.88, 1.12)
             # 真实硬件电刷压降死区 ~30 PWM (0.36V)，配合 tau_c 库仑摩擦构成 45~55 PWM 总起动死区
             self.v_dead_pos = torch.empty(B, device=dev).uniform_(0.30, 0.44)
             self.v_dead_neg = torch.empty(B, device=dev).uniform_(0.30, 0.44)
-            # 传感器残余零位微偏 (±2 ADC 码 ≈ ±0.003 rad)
-            self.theta_zero_bias = torch.empty(B, device=dev).uniform_(-0.004, 0.004)
+            # 传感器残余零位微偏 (依据外部审查专家建议，控制在 ±0.35° = ±0.006 rad，避免将内环冲刷成死区)
+            self.theta_zero_bias = torch.empty(B, device=dev).uniform_(-self.max_zero_bias_rad, self.max_zero_bias_rad)
         else:
             self.motor_gain_scale = torch.ones(B, device=dev)
             self.b1 = torch.full((B,), self.b1_nom, device=dev)
             self.tau_c = torch.full((B,), self.tau_c_nom, device=dev)
+            self.tau_c_pos = self.tau_c.clone()
+            self.tau_c_neg = self.tau_c.clone()
             self.v_dead_pos = torch.full((B,), self.v_dead_nom, device=dev)
             self.v_dead_neg = torch.full((B,), self.v_dead_nom, device=dev)
             self.theta_zero_bias = torch.zeros(B, device=dev)
@@ -464,28 +490,18 @@ class FurutaTorchEnv:
             + self.m2_nom * self.L1 * self.l2 * sin_th * (dtheta ** 2)
         )
 
-        # 计算消除干摩擦时使 ddalpha = -dalpha / dt_phys (即单步刹停至 0) 所需的静摩擦锁定力矩:
+        # RK4 子步内部采用 C^inf 光滑库仑摩擦，保证 4 阶 RK4 积分精度与 BPTT 梯度完全平滑
+        tau_c_eff = torch.where(dalpha >= 0.0, self.tau_c_pos, self.tau_c_neg)
+        tau_coulomb = tau_c_eff * torch.tanh(50.0 * dalpha)
+        f1 = (
+            tau_motor
+            - self.b1 * dalpha
+            - tau_coulomb
+            - Jp * sin_2th * dalpha * dtheta
+            + self.m2_nom * self.L1 * self.l2 * sin_th * (dtheta ** 2)
+        )
+
         det = m11 * m22 - m12 * m12
-        f1_stick_req = (
-            f1_no_fric - (m12 / m22) * f2 + (det / m22) * (dalpha / self.dt_phys)
-        )
-        is_stiction = (torch.abs(dalpha) < 0.005) & (
-            torch.abs(f1_stick_req) <= self.tau_c
-        )
-
-        tau_coulomb_dynamic = self.tau_c * torch.tanh(80.0 * dalpha)
-        tau_coulomb_stiction = torch.clamp(
-            f1_stick_req, -self.tau_c, self.tau_c
-        )
-        # 关键: 前向传播在静摩擦区内精确刹停转臂 (dalpha -> 0)，反向传播使用动态摩擦梯度防止 tau_motor 被代数抵消!
-        tau_coulomb_fwd = torch.where(
-            is_stiction, tau_coulomb_stiction, tau_coulomb_dynamic
-        )
-        tau_coulomb = (
-            tau_coulomb_dynamic + (tau_coulomb_fwd - tau_coulomb_dynamic).detach()
-        )
-        f1 = f1_no_fric - tau_coulomb
-
         ddalpha = (m22 * f1 - m12 * f2) / det
         ddtheta = (-m12 * f1 + m11 * f2) / det
 
@@ -497,7 +513,7 @@ class FurutaTorchEnv:
         disturb_pend_torque: Optional[torch.Tensor] = None,
     ) -> Tuple[Dict[str, torch.Tensor], torch.Tensor]:
         """
-        推进 1ms 控制周期 (5 次 RK4 子步):
+        推进 1ms 控制周期 (Heun 2 次或 RK4 5 次子步):
         注意硬件真实时序: 当前节拍采样计算出的 u_q88 在本拍结束锁存，
         本 1ms 窗口内电机实际承受的是上一拍锁存的占空比 (或者同拍延迟 ~30us 后的占空比)。
         """
@@ -523,9 +539,69 @@ class FurutaTorchEnv:
                 k4 = self._derivatives(s + dt * k3, v_motor, disturb_pend_torque)
                 s = s + (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
 
-        self.state = s
+        # 积分后物理状态更新: 判断静摩擦自锁 (当 |dalpha| < 0.005 rad/s 且净驱动力矩 <= tau_c 时锁死 dalpha = 0)
+        alpha = s[:, 0]
+        dalpha = s[:, 1]
+        theta = s[:, 2]
+        dtheta = s[:, 3]
+
+        sin_th = torch.sin(theta)
+        cos_th = torch.cos(theta)
+        sin_2th = torch.sin(2.0 * theta)
+        v_clamped = torch.clamp(v_motor, -self.V_max, self.V_max)
+        v_eff = torch.where(
+            v_clamped > self.v_dead_pos,
+            v_clamped - self.v_dead_pos,
+            torch.where(
+                v_clamped < -self.v_dead_neg,
+                v_clamped + self.v_dead_neg,
+                torch.zeros_like(v_clamped),
+            ),
+        )
+        km = (self.Kt_nom / self.Rm_nom) * self.motor_gain_scale
+        b_emf = (self.Kt_nom * self.Kb_nom / self.Rm_nom) * self.motor_gain_scale
+        tau_motor = km * v_eff - b_emf * dalpha
+
+        f2 = (
+            self.m2_nom * self.g * self.l2 * sin_th
+            + 0.5 * self.Jp_nom * sin_2th * (dalpha ** 2)
+            - self.b2_nom * dtheta
+            + (disturb_pend_torque if disturb_pend_torque is not None else 0.0)
+        )
+        f1_no_fric = (
+            tau_motor
+            - self.b1 * dalpha
+            - self.Jp_nom * sin_2th * dalpha * dtheta
+            + self.m2_nom * self.L1 * self.l2 * sin_th * (dtheta ** 2)
+        )
+        m12 = self.m2_nom * self.L1 * self.l2 * cos_th
+        m22 = self.Jp_nom
+        tau_drive_net = f1_no_fric - (m12 / m22) * f2
+
+        tau_c_eff = torch.where(dalpha >= 0.0, self.tau_c_pos, self.tau_c_neg)
+        is_stiction = (torch.abs(dalpha) < 0.005) & (torch.abs(tau_drive_net) <= tau_c_eff)
+        dalpha_latched = torch.where(is_stiction, torch.zeros_like(dalpha), dalpha)
+        self.state = torch.stack([alpha, dalpha_latched, theta, dtheta], dim=-1)
+
         self.u_prev_q88 = sat_signed(u_q88, -2560, 2560)
         self.pwm_prev = pwm_applied
 
         obs = self.get_observation()
         return obs, pwm_cmd
+
+    def detach_state(self) -> Dict[str, torch.Tensor]:
+        """分段截断反传 (Truncated BPTT): 截断物理状态与全部传感器滤波器历史队列的 autograd 计算图，并返回完全解耦的 observation"""
+        self.state = self.state.detach()
+        self.u_prev_q88 = self.u_prev_q88.detach()
+        self.pwm_prev = self.pwm_prev.detach()
+        self.applied_target_alpha = self.applied_target_alpha.detach()
+        self.theta_ma4_hist = [t.detach() for t in self.theta_ma4_hist]
+        self.theta_fir8_hist = [t.detach() for t in self.theta_fir8_hist]
+        self.dtheta_iir = self.dtheta_iir.detach()
+        self.alpha_fir16_hist = [t.detach() for t in self.alpha_fir16_hist]
+        self.dalpha_iir = self.dalpha_iir.detach()
+        self._last_theta_deadzone = self._last_theta_deadzone.detach()
+        self._last_dtheta_soft = self._last_dtheta_soft.detach()
+        self._last_alpha_meas = self._last_alpha_meas.detach()
+        self._last_dalpha_blend = self._last_dalpha_blend.detach()
+        return self._build_obs_from_cached()

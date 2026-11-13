@@ -195,16 +195,23 @@ module uart_cmd_rx #(
     // -------------------------------------------------------------------------
     // 3. 指令与调参协议解析状态机 (带 50ms 帧超时保护)
     // -------------------------------------------------------------------------
-    localparam [2:0] PKT_IDLE  = 3'd0;
-    localparam [2:0] PKT_SYNC2 = 3'd1;
-    localparam [2:0] PKT_CMD   = 3'd2;
-    localparam [2:0] PKT_DATA  = 3'd3;
-    localparam [2:0] PKT_CHK   = 3'd4;
+    localparam [2:0] PKT_IDLE     = 3'd0;
+    localparam [2:0] PKT_SYNC2    = 3'd1;
+    localparam [2:0] PKT_CMD      = 3'd2;
+    localparam [2:0] PKT_DATA     = 3'd3;
+    localparam [2:0] PKT_CHK      = 3'd4;
+    localparam [2:0] PKT_NN_SYNC2 = 3'd5;
+    localparam [2:0] PKT_NN_CMD   = 3'd6;
+    localparam [2:0] PKT_NN_SKIP  = 3'd7;
 
     reg [2:0]  pkt_state;
     reg [7:0]  pkt_cmd;
     reg [4:0]  byte_idx;
     reg [7:0]  chk_sum;
+    reg        nn_skip_hdr;
+    reg [2:0]  nn_hdr_idx;
+    reg [7:0]  nn_skip_rem;
+    wire [5:0] nn_word_cnt_clamped = (rx_byte > 8'd32) ? 6'd32 : rx_byte[5:0];
     reg [7:0]  pkt_buf [23:0];
     reg [23:0] timeout_cnt;
 
@@ -271,6 +278,9 @@ module uart_cmd_rx #(
             pkt_cmd                  <= 8'd0;
             byte_idx                 <= 5'd0;
             chk_sum                  <= 8'd0;
+            nn_skip_hdr              <= 1'b0;
+            nn_hdr_idx               <= 3'd0;
+            nn_skip_rem              <= 8'd0;
             chk_sum_20               <= 8'd0;
             timeout_cnt              <= 24'd0;
             gap_cnt                  <= 17'd0;
@@ -434,6 +444,52 @@ module uart_cmd_rx #(
                         end else if (rx_byte == 8'hAA) begin
                             // 2. 检测到二进制调参/控制帧同步字 1
                             pkt_state <= PKT_SYNC2;
+                        end else if (rx_byte == 8'hEA) begin
+                            // 3. 检测到 NN 权重热更新帧同步字 1 (屏蔽载荷中的 ASCII 字符碰撞)
+                            pkt_state <= PKT_NN_SYNC2;
+                        end
+                    end
+
+                    PKT_NN_SYNC2: begin
+                        if (rx_byte == 8'hAE)
+                            pkt_state <= PKT_NN_CMD;
+                        else if (rx_byte != 8'hEA)
+                            pkt_state <= PKT_IDLE;
+                    end
+
+                    PKT_NN_CMD: begin
+                        if (rx_byte == 8'h10) begin
+                            // CMD_WRITE_CHUNK: 等待 5 字节头 (bank, layer, addr_h, addr_l, cnt)
+                            nn_skip_hdr <= 1'b1;
+                            nn_hdr_idx  <= 3'd0;
+                            nn_skip_rem <= 8'd0;
+                            pkt_state   <= PKT_NN_SKIP;
+                        end else if (rx_byte == 8'h11 || rx_byte == 8'h12) begin
+                            // CMD_SWITCH_BANK / CMD_NN_FORCE_EN: 1 字节参数 + 1 字节校验
+                            nn_skip_hdr <= 1'b0;
+                            nn_skip_rem <= 8'd2;
+                            pkt_state   <= PKT_NN_SKIP;
+                        end else begin
+                            pkt_state <= PKT_IDLE;
+                        end
+                    end
+
+                    PKT_NN_SKIP: begin
+                        if (nn_skip_hdr) begin
+                            if (nn_hdr_idx == 3'd4) begin
+                                nn_skip_hdr <= 1'b0;
+                                if (rx_byte == 8'd0)
+                                    nn_skip_rem <= 8'd1;
+                                else
+                                    nn_skip_rem <= {1'b0, nn_word_cnt_clamped, 1'b0} + 8'd1;
+                            end else begin
+                                nn_hdr_idx <= nn_hdr_idx + 3'd1;
+                            end
+                        end else begin
+                            if (nn_skip_rem <= 8'd1)
+                                pkt_state <= PKT_IDLE;
+                            else
+                                nn_skip_rem <= nn_skip_rem - 8'd1;
                         end
                     end
 
