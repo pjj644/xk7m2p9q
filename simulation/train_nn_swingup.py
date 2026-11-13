@@ -19,7 +19,9 @@
 from __future__ import annotations
 import os
 import math
-from typing import Tuple
+import time
+import argparse
+from typing import Tuple, Optional, List
 import numpy as np
 import torch
 import torch.nn as nn
@@ -128,17 +130,123 @@ def hybrid_swingup_balance_expert_q88(
     return torch.clamp(v_smooth * (2560.0 / 12.0), -2560.0, 2560.0)
 
 
-def train_fullcircle_swingup(epochs: int = 600) -> FullCircleMLPControllerQ88:
+def evaluate_fullcircle_swingup(
+    model: FullCircleMLPControllerQ88,
+    device: torch.device,
+    steps: int = 3500,
+    ode_method: str = "rk4",
+) -> Tuple[float, float]:
+    """闭环 3.5s 时域起摆+平衡捕获仿真验证 (16-step CUDAGraph 复用环形缓冲区，零同步/零差分)"""
+    env = FurutaTorchEnv(
+        batch_size=1,
+        device=str(device),
+        domain_rand=False,
+        quantize_sensors=True,
+        use_hw_fric_comp=True,
+        ode_method=ode_method,
+    )
+    init_s = torch.tensor([[0.0, 0.0, math.pi, 0.0]], device=device)
+    env.reset(init_state=init_s, target_alpha=torch.tensor([0.0], device=device))
+    u_prev = torch.zeros(1, device=device)
+    th_rec = torch.empty(steps, device=device, dtype=torch.float32)
+
+    was_training = model.training
+    model.eval()
+    try:
+        with torch.no_grad():
+            if device.type == "cuda" and steps >= 16:
+                # 16 为 LCM(4, 8, 16): 捕获 16 步后所有环形缓冲区指针准确回归初始相位
+                snap = {k: v.clone() for k, v in env.__dict__.items() if torch.is_tensor(v)}
+                th_blk = torch.empty(16, device=device, dtype=torch.float32)
+
+                def _step_blk16() -> None:
+                    for k in range(16):
+                        st = env.state
+                        x_fc = build_fullcircle_inputs_q88(
+                            st[:, 2], st[:, 3], st[:, 0] - env.applied_target_alpha, st[:, 1], u_prev
+                        )
+                        u_pred = model(x_fc)
+                        env.step(u_pred)
+                        u_prev.copy_(u_pred)
+                        th_blk[k] = env.state[0, 2]
+
+                def _restore_snap() -> None:
+                    for k, v in snap.items():
+                        getattr(env, k).copy_(v)
+                    u_prev.zero_()
+                    env._ma4_ptr = 0
+                    env._fir8_ptr = 0
+                    env._fir16_ptr = 0
+
+                cap_stream = torch.cuda.Stream(device=device)
+                with torch.cuda.stream(cap_stream):
+                    _step_blk16()
+                torch.cuda.synchronize()
+                _restore_snap()
+
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=cap_stream):
+                    _step_blk16()
+                _restore_snap()
+
+                n_blk = steps // 16
+                for b in range(n_blk):
+                    graph.replay()
+                    base = b * 16
+                    th_rec[base : base + 16].copy_(th_blk)
+
+                for step in range(n_blk * 16, steps):
+                    st = env.state
+                    x_fc = build_fullcircle_inputs_q88(
+                        st[:, 2], st[:, 3], st[:, 0] - env.applied_target_alpha, st[:, 1], u_prev
+                    )
+                    u_pred = model(x_fc)
+                    env.step(u_pred)
+                    u_prev.copy_(u_pred)
+                    th_rec[step] = env.state[0, 2]
+            else:
+                for step in range(steps):
+                    st = env.state
+                    x_fc = build_fullcircle_inputs_q88(
+                        st[:, 2], st[:, 3], st[:, 0] - env.applied_target_alpha, st[:, 1], u_prev
+                    )
+                    u_pred = model(x_fc)
+                    env.step(u_pred)
+                    u_prev.copy_(u_pred)
+                    th_rec[step] = env.state[0, 2]
+    finally:
+        if was_training:
+            model.train()
+
+    th_np = th_rec.cpu().numpy()
+    th_deg = ((th_np + math.pi) % (2.0 * math.pi) - math.pi) * (180.0 / math.pi)
+    abs_th = np.abs(th_deg)
+    min_th = float(np.min(abs_th))
+    final_th = float(np.mean(abs_th[-500:]))
+    return min_th, final_th
+
+
+def train_fullcircle_swingup(
+    epochs: int = 600,
+    batch_half: int = 2048,
+    ckpt_out: Optional[str] = None,
+    skip_save: bool = False,
+) -> FullCircleMLPControllerQ88:
+    t0 = time.time()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {device} ({torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU'})")
     model = FullCircleMLPControllerQ88().to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=3e-3, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=2e-4)
 
-    print("=== [Stage 2 Extension] 训练 7-32-32-1 全圆周自主起摆+平衡统一神经网络 ===")
+    n_half = int(batch_half)
+    n_total = 2 * n_half
+    zeros_u = torch.zeros(n_total, device=device)
+    ones_w = torch.ones(n_total, device=device)
+
+    print(f"=== [Stage 2 Extension] 训练 7-32-32-1 全圆周自主起摆+平衡统一神经网络 (B={n_total}, epochs={epochs}) ===")
     for ep in range(1, epochs + 1):
         # 50% 采样全圆周起摆区 [-pi, pi], 50% 采样天顶捕获与平衡区 [-0.45, +0.45]
-        n_half = 2048
         th_swing = torch.empty(n_half, device=device).uniform_(-math.pi, math.pi)
         th_bal = torch.empty(n_half, device=device).uniform_(-0.45, 0.45)
         th = torch.cat([th_swing, th_bal])
@@ -147,69 +255,60 @@ def train_fullcircle_swingup(epochs: int = 600) -> FullCircleMLPControllerQ88:
         dth_bal = torch.empty(n_half, device=device).uniform_(-2.5, 2.5)
         dth = torch.cat([dth_swing, dth_bal])
 
-        ea = torch.empty(2 * n_half, device=device).uniform_(-1.5, 1.5)
-        da = torch.empty(2 * n_half, device=device).uniform_(-3.5, 3.5)
+        ea = torch.empty(n_total, device=device).uniform_(-1.5, 1.5)
+        da = torch.empty(n_total, device=device).uniform_(-3.5, 3.5)
 
         # 两步自回归采样生成 up (先以 up=0 计算专家输出 u_base，再叠加 uniform_(-150, 150))
-        u_base = hybrid_swingup_balance_expert_q88(
-            th, dth, ea, da, torch.zeros(2 * n_half, device=device)
-        )
-        up = torch.clamp(
-            u_base + torch.empty_like(u_base).uniform_(-150.0, 150.0),
-            -2560.0,
-            2560.0,
-        )
-
-        x_q88 = build_fullcircle_inputs_q88(th, dth, ea, da, up)
-        y_q88 = hybrid_swingup_balance_expert_q88(th, dth, ea, da, up)
+        with torch.no_grad():
+            u_base = hybrid_swingup_balance_expert_q88(th, dth, ea, da, zeros_u)
+            up = torch.clamp(
+                u_base + torch.empty_like(u_base).uniform_(-150.0, 150.0),
+                -2560.0,
+                2560.0,
+            )
+            x_q88 = build_fullcircle_inputs_q88(th, dth, ea, da, up)
+            y_q88 = hybrid_swingup_balance_expert_q88(th, dth, ea, da, up)
 
         pred_q88 = model(x_q88)
         loss = torch.mean(((pred_q88 - y_q88) / 256.0) ** 2)
 
-        optimizer.zero_grad()
+        optimizer.zero_grad(set_to_none=True)
         loss.backward()
         optimizer.step()
         scheduler.step()
 
         if ep % 150 == 0 or ep == 1:
             mae_pwm = torch.mean(torch.abs(pred_q88 - y_q88)).item() * (1000.0 / 2560.0)
-            print(f"  Epoch {ep:4d}/{epochs} | Loss: {loss.item():.4f} | MAE: {mae_pwm:.2f} PWM")
+            print(f"  Epoch {ep:4d}/{epochs} | Loss: {loss.item():.4f} | MAE: {mae_pwm:.2f} PWM", flush=True)
 
-    ckpt_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mlp_swingup_q88.pt")
-    torch.save({"model_state_dict": model.state_dict()}, ckpt_path)
-    print(f"Saved full-circle swing-up NN checkpoint to {ckpt_path}")
+    if not skip_save:
+        ckpt_path = ckpt_out or os.path.join(os.path.dirname(os.path.abspath(__file__)), "mlp_swingup_q88.pt")
+        torch.save({"model_state_dict": model.state_dict()}, ckpt_path)
+        print(f"Saved full-circle swing-up NN checkpoint to {ckpt_path}")
 
     # 闭环 3.5s 时域起摆+平衡捕获仿真验证 (从下垂静止态 theta=pi, dtheta=0 出发)
     print("\n--- [Validation] 闭环 3.5s 全圆周自主起摆仿真测试 ---")
-    env = FurutaTorchEnv(batch_size=1, device=str(device), domain_rand=False, quantize_sensors=True, use_hw_fric_comp=True)
-    init_s = torch.tensor([[0.0, 0.0, math.pi, 0.0]], device=device)
-    obs = env.reset(init_state=init_s, target_alpha=torch.tensor([0.0], device=device))
-    u_prev = torch.zeros(1, device=device)
-    th_hist = []
-    for step in range(3500):
-        th_val = env.state[0, 2]
-        dth_val = env.state[0, 3]
-        ea_val = env.state[0, 0] - env.applied_target_alpha[0]
-        da_val = env.state[0, 1]
-        x_fc = build_fullcircle_inputs_q88(
-            th_val.unsqueeze(0),
-            dth_val.unsqueeze(0),
-            ea_val.unsqueeze(0),
-            da_val.unsqueeze(0),
-            u_prev,
-        )
-        with torch.no_grad():
-            u_pred = model(x_fc)
-        obs, pwm = env.step(u_pred)
-        u_prev = u_pred
-        th_deg = ((env.state[0, 2].item() + math.pi) % (2.0 * math.pi) - math.pi) * 180.0 / math.pi
-        th_hist.append(abs(th_deg))
-
-    min_th = min(th_hist)
-    final_th = np.mean(th_hist[-500:])
-    print(f"  起摆最高点接近天顶距离: {min_th:.2f}°, 最终稳态|theta|: {final_th:.2f}°")
+    t_eval0 = time.perf_counter()
+    min_th, final_th = evaluate_fullcircle_swingup(model, device, steps=3500)
+    t_eval = time.perf_counter() - t_eval0
+    print(f"  起摆最高点接近天顶距离: {min_th:.2f}°, 最终稳态|theta|: {final_th:.2f}° (eval={t_eval:.3f}s, total={time.time()-t0:.2f}s)")
     return model
 
 
+def main(argv: Optional[List[str]] = None) -> None:
+    parser = argparse.ArgumentParser(description="7-32-32-1 Full-Circle Swingup + Balance Q8.8 NN")
+    parser.add_argument("--epochs", type=int, default=600)
+    parser.add_argument("--batch-half", type=int, default=2048)
+    parser.add_argument("--ckpt-out", type=str, default=None)
+    parser.add_argument("--skip-save", action="store_true")
+    args = parser.parse_args(argv)
+    train_fullcircle_swingup(
+        epochs=args.epochs,
+        batch_half=args.batch_half,
+        ckpt_out=args.ckpt_out,
+        skip_save=args.skip_save,
+    )
+
+
 if __name__ == "__main__":
-    train_fullcircle_swingup()
+    main()
