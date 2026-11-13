@@ -1,11 +1,11 @@
 """Online Real-Time Neural Network Tuner and Hot-Updater for Furuta Pendulum.
 
 Allows non-stop live running on hardware while:
-1. Streaming high-rate telemetry (ASCII + [STATE] binary).
+1. Streaming 1000Hz compact 40-byte binary telemetry (0x5A 0xA5 + CRC16) @ 2Mbps.
 2. Measuring physical steady-state metrics (arm drift, residual oscillation, static lock %).
-3. Hot-updating weights to the inactive Ping-Pong bank over serial in the background.
+3. Hot-updating weights to the inactive Ping-Pong bank over serial with ACK verification.
 4. Atomically switching active bank with zero control glitch.
-5. Auto-trimming output layer bias to lock motor PWM inside the static friction deadband (|PWM| <= 14).
+5. Auto-trimming hidden bias to lock motor PWM inside the static friction deadband (|PWM| <= 14).
 """
 
 import sys
@@ -20,9 +20,15 @@ import numpy as np
 import serial
 
 try:
-    from tools.board_state_protocol import decode_state
+    from tools.board_state_protocol import (
+        BinaryFrameStreamParser,
+        encode_target_0x09,
+    )
 except ImportError:
-    from board_state_protocol import decode_state
+    from board_state_protocol import (
+        BinaryFrameStreamParser,
+        encode_target_0x09,
+    )
 
 # Protocol Sync Bytes & Commands
 SYNC_BYTE1 = 0xEA
@@ -97,43 +103,50 @@ def load_hex_weights(hex_dir: str = "furuta_lqr_ctrl/src") -> dict[str, list[int
 
 
 class HardwareTelemetryBridge:
-    def __init__(self, port: str = "COM8", baudrate: int = 115200):
+    def __init__(self, port: str = "COM8", baudrate: int = 2000000):
         self.port = port
-        self.baudrate = baudrate
+        self.baudrate = int(baudrate)
         self.ser = None
         self.running = False
         self.thread = None
 
-        # Telemetry storage
+        # Telemetry storage (pure 40-byte binary frames @ up to 1000Hz)
         self.lock = threading.Lock()
         self.tx_lock = threading.Lock()
-        self.history = deque(maxlen=400)       # 20Hz ASCII telemetry
-        self.state_history = deque(maxlen=400) # High-precision binary [STATE] telemetry
-        self.raw_log = []
+        self.parser = BinaryFrameStreamParser()
+        self.state_history = deque(maxlen=4000)
         self.latest_board_state = None
         self.latest_state = {
             'theta_deg': 0.0,
             'alpha_deg': 0.0,
+            'target_deg': 0.0,
             'pulse_cnt': 0,
             'adc': 0,
             'zero_eff': 3196,
             'pwm': 0,
             'fsm': 0,
             'motor_en': 0,
-            'mode': 0,
+            'soft_limit': 0,
+            'calib_done': False,
             'nn_en': False,
+            'nn_safety_trip': False,
             'active_bank': 0,
             'flags': 0,
+            'seq': 0,
+            'uptime_ms': 0,
+            'nn_loader_rx_packets': 0,
+            'nn_loader_chk_errors': 0,
             'timestamp': time.time(),
         }
 
     def open(self):
-        self.ser = serial.Serial(self.port, self.baudrate, timeout=0.05)
+        self.ser = serial.Serial(self.port, self.baudrate, timeout=0.02)
         self.ser.reset_input_buffer()
+        self.parser.reset()
         self.running = True
         self.thread = threading.Thread(target=self._rx_loop, daemon=True)
         self.thread.start()
-        print(f"[Bridge] Connected to {self.port} @ {self.baudrate}")
+        print(f"[Bridge] Connected to {self.port} @ {self.baudrate} bps (binary 40B)")
 
     def close(self):
         self.running = False
@@ -161,140 +174,78 @@ class HardwareTelemetryBridge:
     def emergency_stop(self):
         for _ in range(3):
             self._write_bytes(b'E')
-            time.sleep(0.02)
+            time.sleep(0.01)
 
     def zero_arm(self):
         self.send_char('Z')
 
+    def set_target_deg(self, target_deg: float):
+        self._write_bytes(encode_target_0x09(target_deg))
+
+    def ingest_bytes(self, data: bytes, now: float | None = None) -> int:
+        """Feed raw binary telemetry bytes into parser and update state history."""
+        if not data:
+            return 0
+        ts = time.time() if now is None else float(now)
+        frames = self.parser.feed(data)
+        if not frames:
+            return 0
+
+        with self.lock:
+            for pkt in frames:
+                rec = {
+                    'timestamp': ts,
+                    'uptime_ms': pkt['uptime_ms'],
+                    'seq': pkt['seq'],
+                    'theta_deg': pkt['theta_deg'],
+                    'dtheta_rad_s': pkt['dtheta_rad_s'],
+                    'alpha_deg': pkt['alpha_deg'],
+                    'dalpha_rad_s': pkt['dalpha_rad_s'],
+                    'target_deg': pkt['target_deg'],
+                    'pulse_cnt': pkt['pulse_count'],
+                    'adc': pkt['raw_adc'],
+                    'zero_eff': pkt['zero_eff'],
+                    'pwm': pkt['pwm_duty'],
+                    'fsm': pkt['fsm_state'],
+                    'motor_en': 1 if pkt['motor_en'] else 0,
+                    'soft_limit': 1 if pkt['soft_limit_err'] else 0,
+                    'calib_done': pkt['calib_done'],
+                    'flags': pkt['flags'],
+                    'nn_en': pkt['nn_ctrl_enable'],
+                    'nn_safety_trip': pkt['nn_safety_trip'],
+                    'active_bank': pkt['nn_active_bank'],
+                    'nn_loader_rx_packets': pkt['nn_loader_rx_packets'],
+                    'nn_loader_chk_errors': pkt['nn_loader_chk_errors'],
+                }
+                self.latest_board_state = rec
+                self.state_history.append(rec)
+                self.latest_state.update(rec)
+        return len(frames)
+
     def _rx_loop(self):
-        buf = bytearray()
         while self.running:
             try:
-                data = self.ser.read(self.ser.in_waiting or 1)
-                if not data:
-                    continue
-                buf.extend(data)
-                while b'\n' in buf:
-                    idx = buf.find(b'\n')
-                    line_bytes = buf[:idx].strip()
-                    del buf[:idx+1]
-                    if not line_bytes:
-                        continue
-                    try:
-                        line = line_bytes.decode('ascii', errors='ignore')
-                        self._parse_line(line)
-                    except Exception:
-                        pass
+                in_wait = self.ser.in_waiting if self.ser else 0
+                data = self.ser.read(max(40, in_wait or 40))
+                if data:
+                    self.ingest_bytes(data)
             except Exception:
                 if self.running:
-                    time.sleep(0.05)
-
-    def _parse_line(self, line: str):
-        now = time.time()
-        if line.startswith('[STATE]'):
-            try:
-                bs = decode_state(line)
-                th_deg = bs['theta_q16'] / 65536.0 * (180.0 / math.pi)
-                al_deg = bs['pulse_count'] * (360.0 / 1040.0)
-                dbg_fl = bs['dbg_flags']
-                rec = {
-                    'timestamp': now,
-                    'uptime_ms': bs['uptime_ms'],
-                    'theta_deg': th_deg,
-                    'dtheta_rad_s': bs['dtheta_q16'] / 65536.0,
-                    'alpha_deg': al_deg,
-                    'dalpha_rad_s': bs['dalpha_q16'] / 65536.0,
-                    'pulse_cnt': bs['pulse_count'],
-                    'adc': bs['adc'],
-                    'zero_eff': bs['zero_effective'],
-                    'zero_adapt': bs['zero_adapt'],
-                    'zero_config': bs['zero_config'],
-                    'pwm': bs['pwm'],
-                    'fsm': bs['fsm'],
-                    'mode': bs['mode'],
-                    'motor_en': bs['flags'] & 1,
-                    'flags': dbg_fl,
-                    'nn_en': bool(dbg_fl & 0x80),
-                    'active_bank': 1 if (dbg_fl & 0x40) else 0,
-                    'pk1': bs['pk1'],
-                    'pk2': bs['pk2'],
-                    'pk3': bs['pk3'],
-                    'pk4': bs['pk4'],
-                }
-                with self.lock:
-                    self.latest_board_state = rec
-                    self.state_history.append(rec)
-                    # Keep latest_state synchronized
-                    self.latest_state.update({
-                        'theta_deg': th_deg,
-                        'alpha_deg': al_deg,
-                        'pulse_cnt': bs['pulse_count'],
-                        'adc': bs['adc'],
-                        'zero_eff': bs['zero_effective'],
-                        'pwm': bs['pwm'],
-                        'fsm': bs['fsm'],
-                        'motor_en': bs['flags'] & 1,
-                        'mode': bs['mode'],
-                        'nn_en': bool(dbg_fl & 0x80),
-                        'active_bank': 1 if (dbg_fl & 0x40) else 0,
-                        'flags': dbg_fl,
-                        'timestamp': now,
-                    })
-            except Exception:
-                pass
-            return
-
-        # Format 1: ASCII periodic telemetry (20Hz):
-        if 'TH=' in line and 'PWM=' in line:
-            st = dict(self.latest_state)
-            st['timestamp'] = now
-            parts = line.replace('[', '').replace(']', '').replace('|', ' ').split()
-            for p in parts:
-                if '=' in p:
-                    k, v = p.split('=', 1)
-                    try:
-                        if k == 'TH':
-                            st['theta_deg'] = float(v)
-                        elif k == 'AL':
-                            st['alpha_deg'] = float(v)
-                        elif k == 'PLS':
-                            st['pulse_cnt'] = int(v)
-                            st['alpha_deg'] = int(v) * (360.0 / 1040.0)
-                        elif k == 'ADC':
-                            st['adc'] = int(v)
-                        elif k == 'ZR':
-                            st['zero_eff'] = int(v)
-                        elif k == 'PWM':
-                            st['pwm'] = int(v)
-                        elif k == 'S':
-                            st['fsm'] = int(v)
-                        elif k == 'EN':
-                            st['motor_en'] = int(v)
-                        elif k == 'LM':
-                            st['soft_limit'] = int(v)
-                        elif k in ('FL', 'DBG:FL'):
-                            fl_val = int(v, 16)
-                            st['flags'] = fl_val
-                            st['nn_en'] = bool(fl_val & 0x80)
-                            st['active_bank'] = 1 if (fl_val & 0x40) else 0
-                    except ValueError:
-                        pass
-            with self.lock:
-                self.latest_state = st
-                self.history.append(st)
+                    time.sleep(0.02)
 
     def get_stats(self, window_sec: float = 2.0, prefer_binary: bool = True) -> dict:
-        """Computes statistical metrics over recent window (prefers sub-degree [STATE] if available)."""
+        """Computes statistical metrics over recent binary telemetry window."""
         with self.lock:
             now = time.time()
-            bin_recent = [s for s in self.state_history if now - s['timestamp'] <= window_sec]
-            asc_recent = [s for s in self.history if now - s['timestamp'] <= window_sec]
-            recent = bin_recent if (prefer_binary and len(bin_recent) >= 3) else asc_recent
+            recent = [s for s in self.state_history if now - s['timestamp'] <= window_sec]
             st = dict(self.latest_state)
+            crc_errors = self.parser.crc_errors
+            seq_gaps = self.parser.seq_gaps
 
         if not recent:
             return {
                 'count': 0,
+                'pwm_count': 0,
                 'source': 'none',
                 'mean_theta': st['theta_deg'],
                 'std_theta': 0.0,
@@ -309,29 +260,38 @@ class HardwareTelemetryBridge:
                 'fsm': st['fsm'],
                 'adc': st.get('adc', 0),
                 'zero_eff': st.get('zero_eff', 3196),
+                'nn_loader_rx_packets': st.get('nn_loader_rx_packets', 0),
+                'nn_loader_chk_errors': st.get('nn_loader_chk_errors', 0),
+                'crc_errors': crc_errors,
+                'seq_gaps': seq_gaps,
             }
 
-        pwms = [s['pwm'] for s in (asc_recent if asc_recent else recent)]
+        pwms = [s['pwm'] for s in recent]
         alphas = [s['alpha_deg'] for s in recent]
         thetas = [s['theta_deg'] for s in recent]
         dt = recent[-1]['timestamp'] - recent[0]['timestamp']
-        drift_rate = (alphas[-1] - alphas[0]) / dt if dt > 0.4 else 0.0
+        if dt <= 0.4 and len(recent) >= 2:
+            # Allow synthetic bursts using board uptime_ms if wall-clock dt is small
+            dt_hw = (recent[-1]['uptime_ms'] - recent[0]['uptime_ms']) / 1000.0
+            drift_rate = (alphas[-1] - alphas[0]) / dt_hw if dt_hw > 0.4 else 0.0
+        else:
+            drift_rate = (alphas[-1] - alphas[0]) / dt if dt > 0.4 else 0.0
 
         mean_th = sum(thetas) / len(thetas)
         mean_al = sum(alphas) / len(alphas)
         mean_pwm = sum(pwms) / len(pwms)
-        std_pwm = (sum((p - mean_pwm)**2 for p in pwms) / len(pwms)) ** 0.5
+        std_pwm = (sum((p - mean_pwm) ** 2 for p in pwms) / len(pwms)) ** 0.5
         quiet_cnt = sum(1 for p in pwms if abs(p) <= 14)
         quiet_pct = (quiet_cnt / len(pwms)) * 100.0
 
         return {
             'count': len(recent),
             'pwm_count': len(pwms),
-            'source': 'STATE' if recent is bin_recent else 'ASCII',
+            'source': 'BIN40',
             'mean_theta': mean_th,
-            'std_theta': (sum((t - mean_th)**2 for t in thetas) / len(thetas)) ** 0.5,
+            'std_theta': (sum((t - mean_th) ** 2 for t in thetas) / len(thetas)) ** 0.5,
             'mean_alpha': mean_al,
-            'std_alpha': (sum((a - mean_al)**2 for a in alphas) / len(alphas)) ** 0.5,
+            'std_alpha': (sum((a - mean_al) ** 2 for a in alphas) / len(alphas)) ** 0.5,
             'mean_pwm': mean_pwm,
             'std_pwm': std_pwm,
             'quiet_pct': quiet_pct,
@@ -341,20 +301,91 @@ class HardwareTelemetryBridge:
             'fsm': st['fsm'],
             'adc': recent[-1].get('adc', st.get('adc', 0)),
             'zero_eff': recent[-1].get('zero_eff', st.get('zero_eff', 3196)),
+            'nn_loader_rx_packets': recent[-1].get('nn_loader_rx_packets', 0),
+            'nn_loader_chk_errors': recent[-1].get('nn_loader_chk_errors', 0),
+            'crc_errors': crc_errors,
+            'seq_gaps': seq_gaps,
         }
 
-    def upload_layer(self, bank_id: int, layer_id: int, data_words: list[int]):
-        """Uploads a single layer in 32-word chunks to bank_id."""
+    def _chunk_pacing_sec(self, pkt_len: int) -> float:
+        """Compute baud-aware serialization margin for loader packets."""
+        tx_sec = (pkt_len * 10.0) / max(9600, self.baudrate)
+        return max(0.0005, tx_sec * 1.35)
+
+    def wait_for_loader_ack(
+        self,
+        baseline_rx: int,
+        expected_delta: int = 1,
+        baseline_chk_errors: int | None = None,
+        timeout: float = 0.25,
+    ) -> tuple[bool, int, int]:
+        """Wait for nn_loader_rx_packets to advance by expected_delta with zero checksum errors."""
+        deadline = time.monotonic() + timeout
+        while True:
+            with self.lock:
+                cur_rx = int(self.latest_state.get('nn_loader_rx_packets', 0)) & 0xFF
+                cur_err = int(self.latest_state.get('nn_loader_chk_errors', 0)) & 0xFF
+            delta_rx = (cur_rx - (baseline_rx & 0xFF)) & 0xFF
+            err_inc = (
+                0 if baseline_chk_errors is None
+                else ((cur_err - (baseline_chk_errors & 0xFF)) & 0xFF)
+            )
+            if delta_rx >= expected_delta and err_inc == 0:
+                return True, cur_rx, cur_err
+            if err_inc > 0:
+                return False, cur_rx, cur_err
+            if time.monotonic() >= deadline:
+                return False, cur_rx, cur_err
+            time.sleep(0.002)
+
+    def upload_layer(
+        self,
+        bank_id: int,
+        layer_id: int,
+        data_words: list[int],
+        verify_ack: bool = True,
+        max_retries: int = 2,
+    ) -> bool:
+        """Uploads a single layer in 32-word chunks to bank_id with baud-aware pacing and ACK verification."""
         total_words = len(data_words)
         addr = 0
+        all_ok = True
         while addr < total_words:
             chunk = data_words[addr : min(addr + CHUNK_SIZE, total_words)]
             pkt = build_chunk_packet(bank_id, layer_id, addr, chunk)
-            self._write_bytes(pkt)
-            time.sleep(0.008)  # 8ms pacing (> ~6ms serialization time @ 115200 baud for 73 bytes)
-            addr += len(chunk)
+            chunk_ok = True
 
-    def upload_full_model(self, bank_id: int, weights: dict[str, list[int]]):
+            with self.lock:
+                stream_active = len(self.state_history) > 0
+                base_rx = int(self.latest_state.get('nn_loader_rx_packets', 0))
+                base_err = int(self.latest_state.get('nn_loader_chk_errors', 0))
+
+            attempts = (1 + max_retries) if (verify_ack and stream_active) else 1
+            for attempt in range(attempts):
+                if attempt > 0:
+                    with self.lock:
+                        base_rx = int(self.latest_state.get('nn_loader_rx_packets', 0))
+                        base_err = int(self.latest_state.get('nn_loader_chk_errors', 0))
+                self._write_bytes(pkt)
+                time.sleep(self._chunk_pacing_sec(len(pkt)))
+                if verify_ack and stream_active:
+                    chunk_ok, _, _ = self.wait_for_loader_ack(
+                        baseline_rx=base_rx,
+                        expected_delta=1,
+                        baseline_chk_errors=base_err,
+                        timeout=0.05,
+                    )
+                    if chunk_ok:
+                        break
+            if not chunk_ok:
+                all_ok = False
+                print(
+                    f"[WARN] Chunk ACK missing/error: bank={bank_id} layer={layer_id} addr={addr}"
+                )
+            addr += len(chunk)
+        return all_ok
+
+    def upload_full_model(self, bank_id: int, weights: dict[str, list[int]], verify_ack: bool = True) -> bool:
         """Uploads all 6 layers (1313 words) into target bank."""
         layers = [
             (LAYER_FC1_W, weights['fc1_w']),
@@ -364,22 +395,33 @@ class HardwareTelemetryBridge:
             (LAYER_FC3_W, weights['fc3_w']),
             (LAYER_FC3_B, weights['fc3_b']),
         ]
+        ok = True
         for lid, wdata in layers:
-            self.upload_layer(bank_id, lid, wdata)
+            if not self.upload_layer(bank_id, lid, wdata, verify_ack=verify_ack):
+                ok = False
+        return ok
 
     def switch_bank(self, target_bank: int):
         """Sends atomic bank switch command."""
         pkt = build_switch_packet(target_bank)
         self._write_bytes(pkt)
+        time.sleep(self._chunk_pacing_sec(len(pkt)))
 
     def set_nn_enable(self, enable: bool):
         """Forces NN or LQR fallback."""
         pkt = build_force_en_packet(1 if enable else 0)
         self._write_bytes(pkt)
+        time.sleep(self._chunk_pacing_sec(len(pkt)))
 
 
-def run_online_tuner(port: str = "COM8", auto_lock: bool = True, sync_weights: bool = False, hex_dir: str = "furuta_lqr_ctrl/src"):
-    bridge = HardwareTelemetryBridge(port=port)
+def run_online_tuner(
+    port: str = "COM8",
+    baudrate: int = 2000000,
+    auto_lock: bool = True,
+    sync_weights: bool = False,
+    hex_dir: str = "furuta_lqr_ctrl/src",
+):
+    bridge = HardwareTelemetryBridge(port=port, baudrate=baudrate)
     bridge.open()
 
     print("=====================================================================")
@@ -481,9 +523,16 @@ def run_online_tuner(port: str = "COM8", auto_lock: bool = True, sync_weights: b
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description="Furuta Pendulum Online NN Tuner")
     parser.add_argument('--port', type=str, default='COM8', help='Serial COM port')
+    parser.add_argument('--baud', type=int, default=2000000, help='Serial baud rate (default 2000000)')
     parser.add_argument('--hex-dir', type=str, default='furuta_lqr_ctrl/src', help='Directory containing fc*.hex')
     parser.add_argument('--sync-weights', action='store_true', help='Upload full hex weights before tuning')
     parser.add_argument('--no-auto-lock', action='store_true', help='Disable automatic bias trim')
     args = parser.parse_args()
 
-    run_online_tuner(port=args.port, auto_lock=not args.no_auto_lock, sync_weights=args.sync_weights, hex_dir=args.hex_dir)
+    run_online_tuner(
+        port=args.port,
+        baudrate=args.baud,
+        auto_lock=not args.no_auto_lock,
+        sync_weights=args.sync_weights,
+        hex_dir=args.hex_dir,
+    )

@@ -3,7 +3,7 @@
 // 目标芯片: 高云 GW2A-LV55PG484C8/I7
 // 功能描述: 神经网络定点权重在线串口热更新与 Ping-Pong 双缓冲切换协议引擎
 // 协议规范:
-//   同步字: 0xEA 0xAE (避开所有 ASCII 命令与 0xAA 0x55 轨迹/LQR 调参帧)
+//   同步字: 0xEA 0xAE (避开所有 ASCII 命令与 0xAA 0x55 轨迹控制帧)
 //   CMD = 0x10 (CMD_WRITE_CHUNK):
 //     [0..1] 0xEA 0xAE (同步字)
 //     [2]    0x10
@@ -57,27 +57,27 @@ module uart_weight_loader #(
 );
 
     // 状态定义
-    localparam [2:0] ST_IDLE    = 3'd0,
-                     ST_SYNC2   = 3'd1,
-                     ST_CMD     = 3'd2,
-                     ST_HEADER  = 3'd3,
-                     ST_DATA    = 3'd4,
-                     ST_CHK     = 3'd5,
-                     ST_COMMIT  = 3'd6;
+    localparam [2:0] ST_IDLE   = 3'd0,
+                     ST_SYNC2  = 3'd1,
+                     ST_CMD    = 3'd2,
+                     ST_HEADER = 3'd3,
+                     ST_DATA   = 3'd4,
+                     ST_CHK    = 3'd5,
+                     ST_COMMIT = 3'd6;
 
     reg [2:0]  state;
     reg [7:0]  cmd_reg;
     reg [7:0]  chk_calc;
     reg [23:0] timeout_cnt;
 
-    // 50ms 帧超时复位保护 (防止丢包后状态机死锁)
+    // 50ms 帧间空闲超时复位保护 (每次收到有效字节均刷新计数器)
     localparam integer TIMEOUT_LIMIT = CLK_FREQ_HZ / 20;
 
     // 帧头解析寄存器
     reg        pkt_bank;
     reg [2:0]  pkt_layer;
     reg [9:0]  pkt_start_addr;
-    reg [5:0]  pkt_word_cnt;       // 1..32 words
+    reg [5:0]  pkt_word_cnt;       // 0..32 words
     reg [2:0]  hdr_idx;
 
     // 数据缓存区 (支持最多 32 个 16 位字 = 64 字节)
@@ -119,10 +119,12 @@ module uart_weight_loader #(
             cmd_nn_force_en_pulse <= 1'b0;
             weight_wr_en          <= 1'b0;
 
-            // 超时计数器
-            if (state != ST_IDLE && state != ST_COMMIT) begin
+            // 字节到达时刷新超时计数器，避免高密度或分片传输中途误超时
+            if (rx_byte_valid) begin
+                timeout_cnt <= 24'd0;
+            end else if (state != ST_IDLE && state != ST_COMMIT) begin
                 if (timeout_cnt >= TIMEOUT_LIMIT) begin
-                    state <= ST_IDLE;
+                    state       <= ST_IDLE;
                     timeout_cnt <= 24'd0;
                 end else begin
                     timeout_cnt <= timeout_cnt + 24'd1;
@@ -153,13 +155,10 @@ module uart_weight_loader #(
                         cmd_reg  <= rx_byte;
                         chk_calc <= rx_byte;
                         hdr_idx  <= 3'd0;
-                        if (rx_byte == 8'h10) begin // CMD_WRITE_CHUNK
+                        if (rx_byte == 8'h10 || rx_byte == 8'h11 || rx_byte == 8'h12)
                             state <= ST_HEADER;
-                        end else if (rx_byte == 8'h11 || rx_byte == 8'h12) begin // SWITCH or FORCE_EN
-                            state <= ST_HEADER;
-                        end else begin
+                        else
                             state <= ST_IDLE;
-                        end
                     end
                 end
 
@@ -169,14 +168,19 @@ module uart_weight_loader #(
                         if (cmd_reg == 8'h10) begin
                             // CMD_WRITE_CHUNK 头部 5 字节: bank[0], layer[1], addr_hi[2], addr_lo[3], words[4]
                             case (hdr_idx)
-                                3'd0: pkt_bank              <= rx_byte[0];
-                                3'd1: pkt_layer             <= rx_byte[2:0];
-                                3'd2: pkt_start_addr[9:8]   <= rx_byte[1:0];
-                                3'd3: pkt_start_addr[7:0]   <= rx_byte;
+                                3'd0: pkt_bank            <= rx_byte[0];
+                                3'd1: pkt_layer           <= rx_byte[2:0];
+                                3'd2: pkt_start_addr[9:8] <= rx_byte[1:0];
+                                3'd3: pkt_start_addr[7:0] <= rx_byte;
                                 3'd4: begin
-                                    pkt_word_cnt            <= (rx_byte > 8'd32) ? 6'd32 : rx_byte[5:0];
-                                    byte_in_chunk           <= 6'd0;
-                                    state                   <= ST_DATA;
+                                    byte_in_chunk <= 6'd0;
+                                    if (rx_byte == 8'd0) begin
+                                        pkt_word_cnt <= 6'd0;
+                                        state        <= ST_CHK;
+                                    end else begin
+                                        pkt_word_cnt <= (rx_byte > 8'd32) ? 6'd32 : rx_byte[5:0];
+                                        state        <= ST_DATA;
+                                    end
                                 end
                                 default: ;
                             endcase
@@ -200,15 +204,12 @@ module uart_weight_loader #(
                     if (rx_byte_valid) begin
                         chk_calc <= chk_calc + rx_byte;
                         if (byte_in_chunk[0] == 1'b0) begin
-                            // 高 8 位字节暂存
                             high_byte_hold <= rx_byte;
                         end else begin
-                            // 低 8 位字节拼接为 16 位有符号大端字并存入分块缓存
                             chunk_words[byte_in_chunk[5:1]] <= {high_byte_hold, rx_byte};
                         end
                         byte_in_chunk <= byte_in_chunk + 6'd1;
 
-                        // 满 2 * pkt_word_cnt 字节转入校验
                         if (byte_in_chunk + 6'd1 >= {pkt_word_cnt, 1'b0}) begin
                             state <= ST_CHK;
                         end
@@ -218,11 +219,14 @@ module uart_weight_loader #(
                 ST_CHK: begin
                     if (rx_byte_valid) begin
                         if (rx_byte == chk_calc) begin
-                            // 校验通过!
                             packets_received <= packets_received + 16'd1;
                             if (cmd_reg == 8'h10) begin
-                                commit_idx <= 6'd0;
-                                state      <= ST_COMMIT;
+                                if (pkt_word_cnt != 6'd0) begin
+                                    commit_idx <= 6'd0;
+                                    state      <= ST_COMMIT;
+                                end else begin
+                                    state      <= ST_IDLE;
+                                end
                             end else if (cmd_reg == 8'h11) begin
                                 cmd_switch_bank <= 1'b1;
                                 state           <= ST_IDLE;
@@ -233,7 +237,6 @@ module uart_weight_loader #(
                                 state <= ST_IDLE;
                             end
                         end else begin
-                            // 校验失败!
                             checksum_errors <= checksum_errors + 16'd1;
                             state           <= ST_IDLE;
                         end
@@ -241,8 +244,7 @@ module uart_weight_loader #(
                 end
 
                 ST_COMMIT: begin
-                    // 仅当整包校验绝对通过后，才连续 32 拍极速提交入双口 RAM
-                    // 彻底杜绝任何传输坏字写入破坏模型！
+                    // 整包校验绝对通过后，才连续极速提交入双口 BSRAM
                     weight_wr_en    <= 1'b1;
                     weight_wr_layer <= pkt_layer;
                     weight_wr_bank  <= pkt_bank;
