@@ -13,14 +13,12 @@
         <File path="src/traj_gen.v" type="file.verilog" enable="1"/>
         <File path="src/ctrl_fsm.v" type="file.verilog" enable="1"/>
         <File path="src/j280_hw_top.v" type="file.verilog" enable="1"/>
-        <File path="src/mode2_predictive_trim.v" type="file.verilog" enable="1"/>
         <File path="src/uart_telemetry.v" type="file.verilog" enable="1"/>
         <File path="src/uart_cmd_rx.v" type="file.verilog" enable="1"/>
         <File path="src/nn_state_preproc.v" type="file.verilog" enable="1"/>
         <File path="src/mlp_controller.v" type="file.verilog" enable="1"/>
         <File path="src/uart_weight_loader.v" type="file.verilog" enable="1"/>
         <File path="src/mlp_controller_tb.v" type="file.verilog" enable="0"/>
-        <File path="src/furuta_hil_tb.v" type="file.verilog" enable="0"/>
         <File path="src/furuta_lqr_ctrl_tb.v" type="file.verilog" enable="0"/>
         <File path="src/furuta_plant_model.v" type="file.verilog" enable="0"/>
         <File path="src/j280_hw_top_tb.v" type="file.verilog" enable="0"/>
