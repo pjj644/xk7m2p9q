@@ -146,10 +146,32 @@ module angle_sensor_reader #(
     wire [11:0] active_raw_adc  = USE_SPI_ADC ? adc_latch : ext_raw_data;
 
     // -------------------------------------------------------------------------
-    // 4. 角度绝对零点扣减与 360° 全圆周越界解卷绕 (Unwrapping)
+    // 4. 零滞后单拍接触毛刺抑制 + 绝对零点扣减与 360° 全圆周越界解卷绕 (Unwrapping)
     // -------------------------------------------------------------------------
+    // 物理最大角速度 ±35 rad/s 在 1ms 内最大变化仅 ~2.0° (~23 LSB @ 12-bit)。
+    // Phase 2 收紧阈值至 40 LSB (3.52° @ 12-bit, 即 10-bit 域 10 LSB)：
+    // 若单拍出现 > 40 LSB 的孤立尖刺 (例如电位器滑片 1ms 接触毛刺),
+    // 抑制器仅保持上一拍值 1 拍而不引入正常采样通道相位滞后; 若新值连续两拍维持
+    // 则立即放行跟踪真实高速阶跃。
+    localparam [11:0] ADC_GLITCH_STEP_MAX = 12'd40;
+
+    reg        raw_valid_seen_r;
+    reg [11:0] raw_prev_clean_r;
+    reg [11:0] raw_spike_pend_r;
+    reg        raw_spike_held_r;
+    reg [11:0] adc_cand_r;
+    reg [11:0] clean_raw_r;
+
+    wire signed [11:0] sdiff_prev    = $signed(adc_cand_r - raw_prev_clean_r);
+    wire [11:0]        abs_diff_prev = sdiff_prev[11] ? (-sdiff_prev) : sdiff_prev;
+    wire signed [11:0] sdiff_pend    = $signed(adc_cand_r - raw_spike_pend_r);
+    wire [11:0]        abs_diff_pend = sdiff_pend[11] ? (-sdiff_pend) : sdiff_pend;
+    wire               accept_cand   = !raw_valid_seen_r ||
+                                       (abs_diff_prev <= ADC_GLITCH_STEP_MAX) ||
+                                       (raw_spike_held_r && (abs_diff_pend <= ADC_GLITCH_STEP_MAX));
+
     // 12 位 ADC 刻度范围: [0, 4095]
-    // 设零点为 zero_offset_raw，则相对偏离量 diff = active_raw_adc - zero_offset_raw
+    // 设零点为 zero_offset_raw，则相对偏离量 diff = clean_raw_r - zero_offset_raw
     // 若 diff > 2047，说明从逆时针转过了半周边界，将其平移 -4096 (映射到 [-2048, 2047])
     // 若 diff < -2048，说明从顺时针转过了半周边界，将其平移 +4096
     // 这样摆杆在垂直向上 (theta = 0) 附近做微小左右摆动时，diff 严格围绕 0 线性连续变化！
@@ -158,7 +180,7 @@ module angle_sensor_reader #(
     reg signed [12:0] diff_unwrapped;
 
     always @(*) begin
-        diff_raw = $signed({1'b0, active_raw_adc}) - $signed({1'b0, zero_offset_raw});
+        diff_raw = $signed({1'b0, clean_raw_r}) - $signed({1'b0, zero_offset_raw});
         if (diff_raw > 13'sd2047) begin
             diff_unwrapped = diff_raw - 13'sd4096;
         end else if (diff_raw < -13'sd2048) begin
@@ -247,6 +269,12 @@ module angle_sensor_reader #(
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
+            raw_valid_seen_r <= 1'b0;
+            raw_prev_clean_r <= 12'd0;
+            raw_spike_pend_r <= 12'd0;
+            raw_spike_held_r <= 1'b0;
+            adc_cand_r       <= 12'd0;
+            clean_raw_r      <= 12'd0;
             raw_adc_data     <= 12'd0;
             theta_err_q16    <= 32'sd0;
             theta_prev_q16   <= 32'sd0;
@@ -265,6 +293,28 @@ module angle_sensor_reader #(
             dtheta_step_pipe[7] <= 32'sd0;
             sample_done      <= 1'b0;
             filter_step      <= 3'd0;
+        end else if (filter_step == 3'd5) begin
+            // 毛刺抑制预拍: 12-bit 模差尖刺抑制 (>64 LSB 单拍保持上拍干净值, 次拍稳态即跟随)
+            if (accept_cand) begin
+                clean_raw_r      <= adc_cand_r;
+                raw_prev_clean_r <= adc_cand_r;
+                raw_valid_seen_r <= 1'b1;
+                raw_spike_held_r <= 1'b0;
+            end else begin
+                clean_raw_r      <= raw_prev_clean_r;
+                raw_spike_pend_r <= adc_cand_r;
+                raw_spike_held_r <= 1'b1;
+            end
+            filter_step <= 3'd6;
+            sample_done <= 1'b0;
+        end else if (filter_step == 3'd6) begin
+            // 流水拍 1: 锁存去毛刺后 ADC 码值、更新角度、寄存未解卷绕差值
+            raw_adc_data   <= clean_raw_r;
+            theta_err_q16  <= current_theta_q16;
+            theta_prev_q16 <= current_theta_q16;
+            diff_raw_r     <= diff_theta_raw;
+            filter_step    <= 3'd1;
+            sample_done    <= 1'b0;
         end else if (filter_step == 3'd1) begin
             // 流水拍 2: 最短角位移解卷绕 + 推入 8-Tap 滑窗
             diff_unwrapped_r    <= diff_theta_step;
@@ -294,15 +344,12 @@ module angle_sensor_reader #(
             filter_step <= 3'd0;
             sample_done <= 1'b1;
         end else if (process_trigger) begin
-            // 流水拍 1: 锁存 ADC 码值、更新角度、寄存未解卷绕差值
-            raw_adc_data     <= active_raw_adc;
-            theta_err_q16    <= current_theta_q16;
-            theta_prev_q16   <= current_theta_q16;
-            diff_raw_r       <= diff_theta_raw;
-            filter_step      <= 3'd1;
-            sample_done      <= 1'b0;
+            // 毛刺抑制锁存候选输入采样
+            adc_cand_r  <= active_raw_adc;
+            filter_step <= 3'd5;
+            sample_done <= 1'b0;
         end else begin
-            sample_done      <= 1'b0;
+            sample_done <= 1'b0;
         end
     end
 

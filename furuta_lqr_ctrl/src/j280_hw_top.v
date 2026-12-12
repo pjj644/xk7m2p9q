@@ -222,6 +222,8 @@ module j280_hw_top #(
 
     wire [1:0] fsm_state;
     wire       sample_done;
+    wire       fsm_motor_active;
+    wire       reset_integral_pulse;
 
     always @(posedge clk_50m or negedge rst_n) begin
         if (!rst_n) begin
@@ -312,45 +314,12 @@ module j280_hw_top #(
     );
 
     // -------------------------------------------------------------------------
-    // 6. 神经网络控制使能、0x12 强切与 6.0° 硬件单拍脱扣看门狗
+    // 6. 神经网络控制尺度参数与强制使能线声明 (入衡武装与看门狗实现于 Section 12)
     // -------------------------------------------------------------------------
-    reg  nn_ctrl_enable;
-    reg  nn_safety_trip_r;
-    reg  nn_safety_trip_stat;
+    localparam integer NN_ENC_SCALE_SHIFT = (ADC_WIDTH >= 12) ? 2 : 0;
 
     wire       cmd_nn_force_en_pulse;
     wire       cmd_nn_force_en_val;
-
-    wire signed [31:0] nn_mon_abs_theta = theta_err_q16[31] ? (-theta_err_q16) : theta_err_q16;
-
-    // 平衡态下 |theta_err_q16| > 6.0° (6863 Q16) 时单拍强制脱扣回退至对比 LQR
-    always @(posedge clk_50m or negedge rst_n) begin
-        if (!rst_n)
-            nn_safety_trip_r <= 1'b0;
-        else
-            nn_safety_trip_r <= nn_ctrl_enable && (fsm_state == 2'd2) && (nn_mon_abs_theta > 32'sd6863);
-    end
-
-    always @(posedge clk_50m or negedge rst_n) begin
-        if (!rst_n)
-            nn_ctrl_enable <= (DEFAULT_NN_EN != 0);
-        else if (nn_safety_trip_r)
-            nn_ctrl_enable <= 1'b0;
-        else if (cmd_nn_force_en_pulse)
-            nn_ctrl_enable <= cmd_nn_force_en_val;
-        else if (cmd_nn_toggle_pulse)
-            nn_ctrl_enable <= ~nn_ctrl_enable;
-    end
-
-    // 锁存脱扣状态位上报遥测，在 'N'、电机启动或 0xEA 0xAE 0x12 时清除
-    always @(posedge clk_50m or negedge rst_n) begin
-        if (!rst_n)
-            nn_safety_trip_stat <= 1'b0;
-        else if (nn_safety_trip_r)
-            nn_safety_trip_stat <= 1'b1;
-        else if (cmd_nn_toggle_pulse || motor_start_event || cmd_nn_force_en_pulse)
-            nn_safety_trip_stat <= 1'b0;
-    end
 
     // -------------------------------------------------------------------------
     // 7. 例化: 电机编码器 4 倍频与数字滤波测速测角模块
@@ -386,7 +355,6 @@ module j280_hw_top #(
     // -------------------------------------------------------------------------
     // 8. 例化: 精简 Mode 2 目标斜坡轨迹发生器 (0 DSP)
     // -------------------------------------------------------------------------
-    wire               fsm_motor_active;
     wire               mode2_balancing = (fsm_state == 2'd2) && fsm_motor_active;
     wire signed [31:0] mode2_applied_target_q16;
     wire               mode2_reference_moving;
@@ -433,7 +401,6 @@ module j280_hw_top #(
     // -------------------------------------------------------------------------
     // 10. 平衡捕获软接入与硬件对齐传感器调理流水线 (对齐 simulation/nn_env.py)
     // -------------------------------------------------------------------------
-    wire               reset_integral_pulse;
     wire               traj_sync_pulse;
     wire               is_in_balance_zone;
     wire               lqr_en;
@@ -586,10 +553,143 @@ module j280_hw_top #(
     );
 
     // -------------------------------------------------------------------------
-    // 12. 6-32-32-1 定点 Q8.8 神经网络姿态控制核 + Ping-Pong 串口权重热加载
+    // 12. 6-32-32-1 定点 Q8.8 神经网络姿态控制核 + Phase 2 (0-DSP 16.55Hz 陷波 / 0-Lag / 安全武装看门狗)
     // -------------------------------------------------------------------------
-    localparam integer NN_ENC_SCALE_SHIFT = (ADC_WIDTH >= 12) ? 2 : 0;
+    reg [8:0] sample_done_d;
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n)
+            sample_done_d <= 9'd0;
+        else
+            sample_done_d <= {sample_done_d[7:0], sample_done};
+    end
 
+    // 12a. 0-DSP Q24 CSD 16.55 Hz (Q=1.81) 柔性模态双二阶陷波器 (仅 NN 支路, LQR 保持原样)
+    // b0 = 1 - 2^-5 + 2^-8 - 2^-11 = 0.972168; na1 = 2 - 2^-4 - 2^-8 + 2^-12 = 1.933838
+    wire signed [39:0] nn_notch_x_q24 = $signed({theta_err_q16, 8'd0});
+    reg  signed [39:0] nn_notch_x_cur_q24;
+    reg  signed [39:0] nn_notch_x1_q24;
+    reg  signed [39:0] nn_notch_x2_q24;
+    reg  signed [39:0] nn_notch_y1_q24;
+    reg  signed [39:0] nn_notch_y2_q24;
+    reg  signed [39:0] nn_notch_a_q24;
+    reg  signed [39:0] nn_notch_b_q24;
+    reg                nn_notch_bypass_r;
+    reg  signed [31:0] nn_notch_out_q16;
+
+    wire signed [39:0] nn_notch_y_next_q24 =
+        nn_notch_y2_q24 +
+        nn_notch_a_q24 - (nn_notch_a_q24 >>> 5) + (nn_notch_a_q24 >>> 8) - (nn_notch_a_q24 >>> 11) +
+        (nn_notch_b_q24 <<< 1) - (nn_notch_b_q24 >>> 4) - (nn_notch_b_q24 >>> 8) + (nn_notch_b_q24 >>> 12);
+
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n) begin
+            nn_notch_x_cur_q24 <= 40'sd0;
+            nn_notch_x1_q24    <= 40'sd0;
+            nn_notch_x2_q24    <= 40'sd0;
+            nn_notch_y1_q24    <= 40'sd0;
+            nn_notch_y2_q24    <= 40'sd0;
+            nn_notch_a_q24     <= 40'sd0;
+            nn_notch_b_q24     <= 40'sd0;
+            nn_notch_bypass_r  <= 1'b1;
+            nn_notch_out_q16   <= 32'sd0;
+        end else begin
+            if (sample_done) begin
+                nn_notch_x_cur_q24 <= nn_notch_x_q24;
+                nn_notch_a_q24     <= nn_notch_x_q24 + nn_notch_x2_q24 - (nn_notch_y2_q24 <<< 1);
+                nn_notch_b_q24     <= nn_notch_y1_q24 - nn_notch_x1_q24;
+                nn_notch_bypass_r  <= (fsm_state != 2'd2) || !fsm_motor_active || reset_integral_pulse;
+            end
+            if (sample_done_d[0]) begin
+                if (nn_notch_bypass_r) begin
+                    // 非平衡态与刚入衡首拍直接跟踪 theta_err_q16 并预装载 DC 稳态, 避免起摆大阶跃激起陷波振铃
+                    nn_notch_x2_q24  <= nn_notch_x_cur_q24;
+                    nn_notch_x1_q24  <= nn_notch_x_cur_q24;
+                    nn_notch_y2_q24  <= nn_notch_x_cur_q24;
+                    nn_notch_y1_q24  <= nn_notch_x_cur_q24;
+                    nn_notch_out_q16 <= nn_notch_x_cur_q24[39:8];
+                end else begin
+                    nn_notch_x2_q24  <= nn_notch_x1_q24;
+                    nn_notch_x1_q24  <= nn_notch_x_cur_q24;
+                    nn_notch_y2_q24  <= nn_notch_y1_q24;
+                    nn_notch_y1_q24  <= nn_notch_y_next_q24;
+                    nn_notch_out_q16 <= nn_notch_y_next_q24[39:8];
+                end
+            end
+        end
+    end
+
+    // 12b. NN 专属 4-Tap MA + ±0.450° (515 Q16) 软死区 + 0-DSP 8-Tap*125 + 7872/65536 IIR 角速度 (与 ma4 同拍对齐)
+    reg signed [31:0] nn_theta_pipe [0:3];
+    reg signed [31:0] nn_theta_hist [0:7];
+    reg signed [31:0] nn_dtheta_diff_r;
+    reg signed [31:0] nn_dtheta_raw_r;
+    reg signed [47:0] nn_dtheta_err_r;
+    reg signed [31:0] nn_dtheta_q16;
+
+    wire signed [33:0] nn_theta_sum_4tap = nn_theta_pipe[0] + nn_theta_pipe[1] +
+                                           nn_theta_pipe[2] + nn_theta_pipe[3];
+    wire signed [31:0] nn_theta_ma4_q16  = nn_theta_sum_4tap >>> 2;
+    wire signed [31:0] nn_theta_smooth_curr = (fsm_state == 2'd2) ? nn_theta_ma4_q16 : nn_notch_out_q16;
+    wire signed [31:0] nn_theta_deadzone =
+        (nn_theta_smooth_curr > THETA_DEADZONE_1LSB_Q16)  ? (nn_theta_smooth_curr - THETA_DEADZONE_1LSB_Q16) :
+        ((nn_theta_smooth_curr < -THETA_DEADZONE_1LSB_Q16) ? (nn_theta_smooth_curr + THETA_DEADZONE_1LSB_Q16) : 32'sd0);
+
+    wire signed [47:0] nn_dtheta_step_ext =
+        ((nn_dtheta_err_r <<< 13) - (nn_dtheta_err_r <<< 8) - (nn_dtheta_err_r <<< 6)) >>> 16;
+
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n) begin
+            nn_theta_pipe[0] <= 32'sd0;
+            nn_theta_pipe[1] <= 32'sd0;
+            nn_theta_pipe[2] <= 32'sd0;
+            nn_theta_pipe[3] <= 32'sd0;
+            nn_theta_hist[0] <= 32'sd0;
+            nn_theta_hist[1] <= 32'sd0;
+            nn_theta_hist[2] <= 32'sd0;
+            nn_theta_hist[3] <= 32'sd0;
+            nn_theta_hist[4] <= 32'sd0;
+            nn_theta_hist[5] <= 32'sd0;
+            nn_theta_hist[6] <= 32'sd0;
+            nn_theta_hist[7] <= 32'sd0;
+            nn_dtheta_diff_r <= 32'sd0;
+            nn_dtheta_raw_r  <= 32'sd0;
+            nn_dtheta_err_r  <= 48'sd0;
+            nn_dtheta_q16    <= 32'sd0;
+        end else begin
+            if (sample_done_d[1]) begin
+                nn_theta_pipe[0] <= nn_notch_out_q16;
+                nn_theta_pipe[1] <= nn_theta_pipe[0];
+                nn_theta_pipe[2] <= nn_theta_pipe[1];
+                nn_theta_pipe[3] <= nn_theta_pipe[2];
+                nn_dtheta_diff_r <= nn_notch_out_q16 - nn_theta_hist[7];
+                nn_theta_hist[0] <= nn_notch_out_q16;
+                nn_theta_hist[1] <= nn_theta_hist[0];
+                nn_theta_hist[2] <= nn_theta_hist[1];
+                nn_theta_hist[3] <= nn_theta_hist[2];
+                nn_theta_hist[4] <= nn_theta_hist[3];
+                nn_theta_hist[5] <= nn_theta_hist[4];
+                nn_theta_hist[6] <= nn_theta_hist[5];
+                nn_theta_hist[7] <= nn_theta_hist[6];
+            end
+            if (sample_done_d[2]) begin
+                nn_dtheta_raw_r <= (nn_dtheta_diff_r <<< 7) - (nn_dtheta_diff_r <<< 2) + nn_dtheta_diff_r;
+            end
+            if (sample_done_d[3]) begin
+                nn_dtheta_err_r <= {{16{nn_dtheta_raw_r[31]}}, nn_dtheta_raw_r} -
+                                   {{16{nn_dtheta_q16[31]}}, nn_dtheta_q16};
+            end
+            if (sample_done_d[4]) begin
+                nn_dtheta_q16 <= nn_dtheta_q16 + nn_dtheta_step_ext[31:0];
+            end
+        end
+    end
+
+    wire [31:0] nn_abs_dtheta_raw = nn_dtheta_q16[31] ? (-nn_dtheta_q16) : nn_dtheta_q16;
+    wire signed [31:0] nn_dtheta_soft =
+        (nn_abs_dtheta_raw <= 32'sd29491) ? (nn_dtheta_q16 >>> 1) :
+        (nn_dtheta_q16[31] ? (nn_dtheta_q16 + 32'sd14745) : (nn_dtheta_q16 - 32'sd14745));
+
+    // 12c. NN 专属转臂误差与 0-Lag 编码器速度混合阻尼 (于 sample_done_d[7] 同拍采样 lqr_dalpha_err_q16)
     reg signed [31:0] nn_alpha_err_r;
     always @(posedge clk_50m or negedge rst_n) begin
         if (!rst_n) begin
@@ -603,7 +703,116 @@ module j280_hw_top #(
         end
     end
 
+    reg signed [31:0] nn_damping_velocity;
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n)
+            nn_damping_velocity <= 32'sd0;
+        else if (!fsm_motor_active || (fsm_state != 2'd2) || clear_pos_pulse)
+            nn_damping_velocity <= lqr_dalpha_err_q16;
+        else if (sample_done_d[7])
+            nn_damping_velocity <= nn_damping_velocity +
+                ((lqr_dalpha_err_q16 - nn_damping_velocity) >>> 2);
+    end
+
+    wire signed [31:0] nn_damping_blend = (lqr_dalpha_err_q16 >>> 2) +
+        nn_damping_velocity - (nn_damping_velocity >>> 2);
+
+    // 12d. 安全入衡武装 (|theta|<=4.0°, |nn_dtheta|<=1.60 rad/s, |alpha_err|<=45° 持续 16ms) 与确认式看门狗
+    localparam signed [31:0] NN_ARM_ANG_THRESH_Q16  = 32'sd4575;   // ±4.0° 入衡倾角门限
+    localparam signed [31:0] NN_ARM_DTH_THRESH_Q16  = 32'sd104858; // ±1.60 rad/s 入衡角速度门限
+    localparam signed [31:0] NN_ARM_POS_THRESH_Q16  = (32'sd13383 <<< NN_ENC_SCALE_SHIFT); // ±45.0° 臂角门限
+    localparam signed [31:0] NN_WD_ANG_THRESH_Q16   = 32'sd7436;   // ±6.5° (2ms 确认脱扣)
+    localparam signed [31:0] NN_WD_EMERG_THRESH_Q16 = 32'sd9724;   // ±8.5° (1ms 紧急脱扣)
+
+    reg       nn_ctrl_enable;
+    reg       nn_entry_armed;
+    reg [4:0] nn_bal_settle_cnt;
+    reg [1:0] nn_wd_cnt;
+    reg       nn_safety_trip_r;
+    reg       nn_safety_trip_stat;
+
+    wire signed [31:0] nn_mon_abs_theta   = theta_err_q16[31]        ? (-theta_err_q16)        : theta_err_q16;
+    wire signed [31:0] nn_mon_abs_dtheta  = dtheta_q16[31]           ? (-dtheta_q16)           : dtheta_q16;
+    wire signed [31:0] nn_mon_abs_pos_err = srv_position_error_r[31] ? (-srv_position_error_r) : srv_position_error_r;
+    wire               nn_balance_active  = nn_ctrl_enable && nn_entry_armed;
+
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n) begin
+            nn_bal_settle_cnt <= 5'd0;
+            nn_entry_armed    <= 1'b0;
+        end else if ((fsm_state != 2'd2) || !fsm_motor_active || reset_integral_pulse || nn_safety_trip_r) begin
+            nn_bal_settle_cnt <= 5'd0;
+            nn_entry_armed    <= 1'b0;
+        end else if (((cmd_nn_force_en_pulse && cmd_nn_force_en_val) ||
+                      (cmd_nn_toggle_pulse && !nn_ctrl_enable)) &&
+                     (nn_mon_abs_theta <= NN_WD_ANG_THRESH_Q16)) begin
+            nn_bal_settle_cnt <= 5'd15;
+            nn_entry_armed    <= 1'b1;
+        end else if (sample_done_d[6] && !nn_entry_armed) begin
+            if ((nn_mon_abs_theta   <= NN_ARM_ANG_THRESH_Q16) &&
+                (nn_mon_abs_dtheta  <= NN_ARM_DTH_THRESH_Q16) &&
+                (nn_mon_abs_pos_err <= NN_ARM_POS_THRESH_Q16)) begin
+                if (nn_bal_settle_cnt >= 5'd15)
+                    nn_entry_armed <= 1'b1;
+                else
+                    nn_bal_settle_cnt <= nn_bal_settle_cnt + 5'd1;
+            end else begin
+                nn_bal_settle_cnt <= 5'd0;
+            end
+        end
+    end
+
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n) begin
+            nn_wd_cnt        <= 2'd0;
+            nn_safety_trip_r <= 1'b0;
+        end else begin
+            nn_safety_trip_r <= 1'b0;
+            if (!nn_ctrl_enable || !nn_entry_armed || (fsm_state != 2'd2) ||
+                !fsm_motor_active || reset_integral_pulse) begin
+                nn_wd_cnt <= 2'd0;
+            end else if (sample_done_d[6]) begin
+                if (nn_mon_abs_theta > NN_WD_EMERG_THRESH_Q16) begin
+                    nn_wd_cnt        <= 2'd0;
+                    nn_safety_trip_r <= 1'b1;
+                end else if (nn_mon_abs_theta > NN_WD_ANG_THRESH_Q16) begin
+                    if (nn_wd_cnt >= 2'd1) begin
+                        nn_wd_cnt        <= 2'd0;
+                        nn_safety_trip_r <= 1'b1;
+                    end else begin
+                        nn_wd_cnt <= nn_wd_cnt + 2'd1;
+                    end
+                end else begin
+                    nn_wd_cnt <= 2'd0;
+                end
+            end
+        end
+    end
+
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n)
+            nn_ctrl_enable <= (DEFAULT_NN_EN != 0);
+        else if (nn_safety_trip_r)
+            nn_ctrl_enable <= 1'b0;
+        else if (cmd_nn_force_en_pulse)
+            nn_ctrl_enable <= cmd_nn_force_en_val;
+        else if (cmd_nn_toggle_pulse)
+            nn_ctrl_enable <= ~nn_ctrl_enable;
+        else if (motor_start_event && nn_safety_trip_stat && (DEFAULT_NN_EN != 0))
+            nn_ctrl_enable <= 1'b1;
+    end
+
+    always @(posedge clk_50m or negedge rst_n) begin
+        if (!rst_n)
+            nn_safety_trip_stat <= 1'b0;
+        else if (nn_safety_trip_r)
+            nn_safety_trip_stat <= 1'b1;
+        else if (cmd_nn_toggle_pulse || motor_start_event || cmd_nn_force_en_pulse)
+            nn_safety_trip_stat <= 1'b0;
+    end
+
     wire signed [15:0] nn_x0_q88, nn_x1_q88, nn_x2_q88, nn_x3_q88, nn_x4_q88, nn_x5_q88;
+    wire signed [15:0] nn_x6_q88, nn_x7_q88, nn_x8_q88, nn_x9_q88, nn_x10_q88, nn_x11_q88;
     wire               nn_preproc_done;
     wire signed [15:0] nn_u_out;
     wire signed [15:0] nn_pwm_duty;
@@ -613,22 +822,25 @@ module j280_hw_top #(
     always @(posedge clk_50m or negedge rst_n) begin
         if (!rst_n)
             nn_u_prev_q88 <= 16'sd0;
-        else if ((fsm_state != 2'd2) || !fsm_motor_active)
+        else if ((fsm_state != 2'd2) || !fsm_motor_active || !nn_balance_active)
             nn_u_prev_q88 <= 16'sd0;
         else if (nn_calc_done)
             nn_u_prev_q88 <= nn_u_out;
     end
+
+    wire nn_state_clear = !nn_balance_active || (fsm_state != 2'd2) || !fsm_motor_active || reset_integral_pulse;
 
     nn_state_preproc #(
         .ENC_SCALE_SHIFT(NN_ENC_SCALE_SHIFT)
     ) u_nn_preproc (
         .clk          (clk_50m),
         .rst_n        (rst_n),
-        .calc_en      (sample_done),
-        .theta_in_q16 (theta_err_deadzone),
-        .dtheta_in_q16(dtheta_soft),
+        .calc_en      (sample_done_d[8]),
+        .state_clear  (nn_state_clear),
+        .theta_in_q16 (theta_err_q16),
+        .dtheta_in_q16(dtheta_q16),
         .alpha_err_q16(nn_alpha_err_r),
-        .dalpha_in_q16(mode2_damping_blend),
+        .dalpha_in_q16(nn_damping_blend),
         .u_prev_q88   (nn_u_prev_q88),
         .x0_q88       (nn_x0_q88),
         .x1_q88       (nn_x1_q88),
@@ -636,13 +848,19 @@ module j280_hw_top #(
         .x3_q88       (nn_x3_q88),
         .x4_q88       (nn_x4_q88),
         .x5_q88       (nn_x5_q88),
+        .x6_q88       (nn_x6_q88),
+        .x7_q88       (nn_x7_q88),
+        .x8_q88       (nn_x8_q88),
+        .x9_q88       (nn_x9_q88),
+        .x10_q88      (nn_x10_q88),
+        .x11_q88      (nn_x11_q88),
         .preproc_done (nn_preproc_done)
     );
 
     wire               nn_weight_wr_en;
     wire [2:0]         nn_weight_wr_layer;
     wire               nn_weight_wr_bank;
-    wire [9:0]         nn_weight_wr_addr;
+    wire [12:0]        nn_weight_wr_addr;
     wire signed [15:0] nn_weight_wr_data;
     wire               nn_cmd_switch_bank;
     wire               nn_cmd_target_bank;
@@ -672,27 +890,28 @@ module j280_hw_top #(
     );
 
     mlp_controller #(
-        .FC1_W_FILE("fc1_w.hex"),
-        .FC1_B_FILE("fc1_b.hex"),
-        .FC2_W_FILE("fc2_w.hex"),
-        .FC2_B_FILE("fc2_b.hex"),
-        .FC3_W_FILE("fc3_w.hex"),
-        .FC3_B_FILE("fc3_b.hex")
+        .WEIGHTS_FILE("nn_v2_weights.hex")
     ) u_mlp_ctrl (
         .clk            (clk_50m),
         .rst_n          (rst_n),
         .start          (nn_preproc_done),
+        .state_clear    (nn_state_clear),
         .x0             (nn_x0_q88),
         .x1             (nn_x1_q88),
         .x2             (nn_x2_q88),
         .x3             (nn_x3_q88),
         .x4             (nn_x4_q88),
         .x5             (nn_x5_q88),
+        .x6             (nn_x6_q88),
+        .x7             (nn_x7_q88),
+        .x8             (nn_x8_q88),
+        .x9             (nn_x9_q88),
+        .x10            (nn_x10_q88),
+        .x11            (nn_x11_q88),
         .u_out          (nn_u_out),
         .pwm_duty       (nn_pwm_duty),
         .done           (nn_calc_done),
         .weight_wr_en   (nn_weight_wr_en),
-        .weight_wr_layer(nn_weight_wr_layer),
         .weight_wr_bank (nn_weight_wr_bank),
         .weight_wr_addr (nn_weight_wr_addr),
         .weight_wr_data (nn_weight_wr_data),
@@ -701,8 +920,8 @@ module j280_hw_top #(
         .cur_active_bank(nn_cur_active_bank)
     );
 
-    wire signed [15:0] active_balance_pwm  = nn_ctrl_enable ? nn_pwm_duty  : lqr_pwm_duty;
-    wire               active_balance_done = nn_ctrl_enable ? nn_calc_done : lqr_calc_done;
+    wire signed [15:0] active_balance_pwm  = nn_balance_active ? nn_pwm_duty  : lqr_pwm_duty;
+    wire               active_balance_done = nn_balance_active ? nn_calc_done : lqr_calc_done;
 
     // -------------------------------------------------------------------------
     // 13. 例化: 四态主控制状态机与静摩擦死区/破摩补偿驱动输出
@@ -730,28 +949,16 @@ module j280_hw_top #(
         .motor_active        (fsm_motor_active)
     );
 
-    // 动态平滑摩擦前馈补偿与 [-14, +14] PWM 静音自锁死区窗口
-    localparam signed [15:0] FRIC_QUIET_BOUND  = 16'sd14;
-    localparam signed [15:0] FRIC_ACTIVE_BOUND = 16'sd30;
-    localparam signed [15:0] FRIC_OFFSET       = 16'sd30;
+    // -------------------------------------------------------------------------
+    // 13b. 静摩擦自锁死区: 消融胜出的 mute_only 策略 (|PWM| <= 14 静音为 0，|PWM| > 14 原样输出)
+    // -------------------------------------------------------------------------
+    localparam signed [15:0] FRIC_QUIET_BOUND = 16'sd14;
 
-    wire signed [15:0] du_pos        = final_pwm_duty - FRIC_QUIET_BOUND;
-    wire signed [15:0] du_neg        = -FRIC_QUIET_BOUND - final_pwm_duty;
-    wire signed [15:0] pwm_trans_pos = FRIC_QUIET_BOUND + ((du_pos <<< 1) + du_pos - (du_pos >>> 3));
-    wire signed [15:0] pwm_trans_neg = -FRIC_QUIET_BOUND - ((du_neg <<< 1) + du_neg - (du_neg >>> 3));
-
-    wire signed [15:0] pwm_with_friction =
-        (final_pwm_duty > FRIC_ACTIVE_BOUND)   ? (final_pwm_duty + FRIC_OFFSET) :
-        ((final_pwm_duty < -FRIC_ACTIVE_BOUND) ? (final_pwm_duty - FRIC_OFFSET) :
-        ((final_pwm_duty > FRIC_QUIET_BOUND)   ? pwm_trans_pos :
-        ((final_pwm_duty < -FRIC_QUIET_BOUND)  ? pwm_trans_neg : final_pwm_duty)));
-
-    wire signed [15:0] pwm_comp_clamped =
-        (pwm_with_friction > 16'sd1000)   ? 16'sd1000 :
-        ((pwm_with_friction < -16'sd1000) ? -16'sd1000 : pwm_with_friction);
+    wire signed [15:0] pwm_mute_only =
+        ((final_pwm_duty >= -FRIC_QUIET_BOUND) && (final_pwm_duty <= FRIC_QUIET_BOUND)) ? 16'sd0 : final_pwm_duty;
 
     wire signed [15:0] active_motor_pwm =
-        (fsm_state == 2'd2) ? pwm_comp_clamped : final_pwm_duty;
+        (fsm_state == 2'd2) ? pwm_mute_only : final_pwm_duty;
 
     reg signed [15:0] active_motor_pwm_reg;
     always @(posedge clk_50m or negedge rst_n) begin
@@ -795,8 +1002,9 @@ module j280_hw_top #(
     wire led_calib_ok  = zero_calibrated ? 1'b1 : blink_1hz;
     wire led_motor_run = (fsm_state == 2'd3) ? blink_10hz :
                          ((fsm_motor_active && (final_pwm_duty != 16'sd0)) ? 1'b1 : 1'b0);
+    wire nn_telem_en   = (fsm_state == 2'd2) ? nn_balance_active : nn_ctrl_enable;
     wire led_mode      = nn_safety_trip_stat ? blink_10hz :
-                         (nn_ctrl_enable ? 1'b1 : blink_1hz);
+                         (nn_telem_en ? 1'b1 : blink_1hz);
 
     assign led = {led_mode, led_motor_run, led_calib_ok, led_balance};
 
@@ -814,7 +1022,7 @@ module j280_hw_top #(
         .motor_en            (motor_en_latch),
         .calib_done          (zero_calibrated),
         .soft_limit_err      (soft_limit_err),
-        .nn_ctrl_enable      (nn_ctrl_enable),
+        .nn_ctrl_enable      (nn_telem_en),
         .nn_active_bank      (nn_cur_active_bank),
         .nn_safety_trip      (nn_safety_trip_stat),
         .key_sw_raw          (key_sw),

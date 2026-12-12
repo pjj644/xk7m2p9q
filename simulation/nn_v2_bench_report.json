@@ -1,0 +1,390 @@
+{
+  "parity": {
+    "device": "cpu",
+    "n_vec": 10000,
+    "max_u0_diff_lsb": 0.0,
+    "max_uall_diff_lsb": 0.0,
+    "max_h_diff_lsb": 0.0,
+    "max_preproc_x_diff_lsb": 0.0,
+    "max_pwm_diff_lsb": 0.0,
+    "gru_z": 888,
+    "gru_r": 888,
+    "gru_n": 888,
+    "fc1": 1776,
+    "fc2": 1568,
+    "fc_out_u0": 33,
+    "total_words_i16": 6041,
+    "total_bytes_per_bank": 12082,
+    "closed_loop_u0_diff_lsb": 0,
+    "closed_loop_h_diff_lsb": 0
+  },
+  "fric_mode": "mute_only",
+  "scenarios": {
+    "0deg_settled": {
+      "v1": {
+        "fall_pct": 0.0,
+        "th_std_deg": 0.574357408707953,
+        "al_rms_deg": 95.65435449286296,
+        "true_lock_pct": 7.63235294117647,
+        "sustain_100ms_pct": 0.0,
+        "sustain_200ms_pct": 0.0,
+        "sustain_500ms_pct": 0.0,
+        "mean_streak_ms": 0.9154827803103933,
+        "max_streak_ms": 3.71875,
+        "best_env_streak_ms": 13.0,
+        "cross14_hz": 79.21875
+      },
+      "v2": {
+        "fall_pct": 0.0,
+        "th_std_deg": 2.034797340124043,
+        "al_rms_deg": 6.214567219789176,
+        "true_lock_pct": 38.52205882352941,
+        "sustain_100ms_pct": 35.47610294117647,
+        "sustain_200ms_pct": 34.9733455882353,
+        "sustain_500ms_pct": 29.463235294117645,
+        "mean_streak_ms": 754.645651806255,
+        "max_streak_ms": 1132.6875,
+        "best_env_streak_ms": 3400.0,
+        "cross14_hz": 63.82352941176471
+      }
+    },
+    "catch_6deg": {
+      "v1": {
+        "fall_pct": 0.0,
+        "th_std_deg": 0.600277102509783,
+        "al_rms_deg": 94.25309235315427,
+        "true_lock_pct": 0.4722222222222222,
+        "sustain_100ms_pct": 0.0,
+        "sustain_200ms_pct": 0.0,
+        "sustain_500ms_pct": 0.0,
+        "mean_streak_ms": 0.32018686495298754,
+        "max_streak_ms": 0.90625,
+        "best_env_streak_ms": 10.0,
+        "cross14_hz": 19.131944444444443
+      },
+      "v2": {
+        "fall_pct": 0.0,
+        "th_std_deg": 2.340410286624929,
+        "al_rms_deg": 6.839327587443185,
+        "true_lock_pct": 16.850694444444443,
+        "sustain_100ms_pct": 13.092592592592593,
+        "sustain_200ms_pct": 11.421296296296298,
+        "sustain_500ms_pct": 2.420138888888889,
+        "mean_streak_ms": 16.98787627546339,
+        "max_streak_ms": 264.25,
+        "best_env_streak_ms": 1048.0,
+        "cross14_hz": 83.76157407407408
+      }
+    },
+    "step_45deg": {
+      "v1": {
+        "fall_pct": 0.0,
+        "th_std_deg": 0.8398214080534401,
+        "al_rms_deg": 129.14429080578037,
+        "true_lock_pct": 1.9956140350877192,
+        "sustain_100ms_pct": 0.0,
+        "sustain_200ms_pct": 0.0,
+        "sustain_500ms_pct": 0.0,
+        "mean_streak_ms": 0.5723343969356445,
+        "max_streak_ms": 1.625,
+        "best_env_streak_ms": 7.0,
+        "cross14_hz": 33.85964912280702
+      },
+      "v2": {
+        "fall_pct": 0.0,
+        "th_std_deg": 1.759151305207996,
+        "al_rms_deg": 5.323472936595615,
+        "true_lock_pct": 17.25877192982456,
+        "sustain_100ms_pct": 12.767543859649123,
+        "sustain_200ms_pct": 10.717105263157896,
+        "sustain_500ms_pct": 6.548245614035086,
+        "mean_streak_ms": 14.977388340899251,
+        "max_streak_ms": 231.875,
+        "best_env_streak_ms": 1261.0,
+        "cross14_hz": 84.86842105263158
+      }
+    },
+    "step_120deg": {
+      "v1": {
+        "fall_pct": 0.0,
+        "th_std_deg": 0.7884080384544965,
+        "al_rms_deg": 264.68322304060575,
+        "true_lock_pct": 2.384803921568627,
+        "sustain_100ms_pct": 0.0,
+        "sustain_200ms_pct": 0.0,
+        "sustain_500ms_pct": 0.0,
+        "mean_streak_ms": 0.6748085930676632,
+        "max_streak_ms": 2.2083333333333335,
+        "best_env_streak_ms": 9.0,
+        "cross14_hz": 37.0343137254902
+      },
+      "v2": {
+        "fall_pct": 0.0,
+        "th_std_deg": 1.9346063179485906,
+        "al_rms_deg": 5.600037095701677,
+        "true_lock_pct": 14.272058823529413,
+        "sustain_100ms_pct": 10.75,
+        "sustain_200ms_pct": 9.632352941176471,
+        "sustain_500ms_pct": 4.21078431372549,
+        "mean_streak_ms": 11.66624760813391,
+        "max_streak_ms": 187.20833333333334,
+        "best_env_streak_ms": 1033.0,
+        "cross14_hz": 89.31372549019608
+      }
+    },
+    "adc_spike_1.5x": {
+      "v1": {
+        "fall_pct": 0.0,
+        "th_std_deg": 0.5019792965480846,
+        "al_rms_deg": 84.97156112402459,
+        "true_lock_pct": 4.544540229885057,
+        "sustain_100ms_pct": 0.0,
+        "sustain_200ms_pct": 0.0,
+        "sustain_500ms_pct": 0.0,
+        "mean_streak_ms": 0.6078768652348079,
+        "max_streak_ms": 2.0416666666666665,
+        "best_env_streak_ms": 8.0,
+        "cross14_hz": 80.7183908045977
+      },
+      "v2": {
+        "fall_pct": 0.0,
+        "th_std_deg": 1.31000426478308,
+        "al_rms_deg": 4.912355418014839,
+        "true_lock_pct": 11.522988505747128,
+        "sustain_100ms_pct": 9.820402298850574,
+        "sustain_200ms_pct": 9.652298850574711,
+        "sustain_500ms_pct": 8.810344827586206,
+        "mean_streak_ms": 183.64562151674633,
+        "max_streak_ms": 269.4583333333333,
+        "best_env_streak_ms": 2900.0,
+        "cross14_hz": 82.29885057471265
+      }
+    },
+    "real_hw_p2_fail": {
+      "v1": {
+        "fall_pct": 0.0,
+        "th_std_deg": 0.7534792911150573,
+        "al_rms_deg": 91.70815442132361,
+        "true_lock_pct": 1.8749999999999998,
+        "sustain_100ms_pct": 0.0,
+        "sustain_200ms_pct": 0.0,
+        "sustain_500ms_pct": 0.0,
+        "mean_streak_ms": 0.6046073438330555,
+        "max_streak_ms": 1.75,
+        "best_env_streak_ms": 10.0,
+        "cross14_hz": 31.841517857142858
+      },
+      "v2": {
+        "fall_pct": 0.0,
+        "th_std_deg": 2.2862195164794503,
+        "al_rms_deg": 6.804156759993844,
+        "true_lock_pct": 22.91517857142857,
+        "sustain_100ms_pct": 19.43861607142857,
+        "sustain_200ms_pct": 18.49330357142857,
+        "sustain_500ms_pct": 13.341517857142856,
+        "mean_streak_ms": 128.8585740961312,
+        "max_streak_ms": 510.3125,
+        "best_env_streak_ms": 2800.0,
+        "cross14_hz": 76.33928571428572
+      }
+    }
+  },
+  "bias_sweep": {
+    "-2.2deg": {
+      "v1": {
+        "fall_pct": 0.0,
+        "th_std_deg": 0.14789532530074245,
+        "al_rms_deg": 163.95932945612265,
+        "true_lock_pct": 0.0,
+        "sustain_100ms_pct": 0.0,
+        "sustain_200ms_pct": 0.0,
+        "sustain_500ms_pct": 0.0,
+        "mean_streak_ms": 0.0,
+        "max_streak_ms": 0.0,
+        "best_env_streak_ms": 0.0,
+        "cross14_hz": 11.93359375
+      },
+      "v2": {
+        "fall_pct": 0.0,
+        "th_std_deg": 1.9120367037320074,
+        "al_rms_deg": 6.375095130868886,
+        "true_lock_pct": 35.306640625,
+        "sustain_100ms_pct": 29.6953125,
+        "sustain_200ms_pct": 26.765625,
+        "sustain_500ms_pct": 17.326171875,
+        "mean_streak_ms": 38.3586412854647,
+        "max_streak_ms": 758.125,
+        "best_env_streak_ms": 1649.0,
+        "cross14_hz": 74.94140625
+      }
+    },
+    "-1.5deg": {
+      "v1": {
+        "fall_pct": 0.0,
+        "th_std_deg": 0.18022323386658903,
+        "al_rms_deg": 114.33895033063983,
+        "true_lock_pct": 0.0,
+        "sustain_100ms_pct": 0.0,
+        "sustain_200ms_pct": 0.0,
+        "sustain_500ms_pct": 0.0,
+        "mean_streak_ms": 0.0,
+        "max_streak_ms": 0.0,
+        "best_env_streak_ms": 0.0,
+        "cross14_hz": 19.765625
+      },
+      "v2": {
+        "fall_pct": 0.0,
+        "th_std_deg": 2.0541933526457186,
+        "al_rms_deg": 5.7895449106157075,
+        "true_lock_pct": 29.884765625,
+        "sustain_100ms_pct": 26.234375,
+        "sustain_200ms_pct": 24.107421875,
+        "sustain_500ms_pct": 13.951171875,
+        "mean_streak_ms": 90.95219968763338,
+        "max_streak_ms": 662.0,
+        "best_env_streak_ms": 2974.0,
+        "cross14_hz": 70.859375
+      }
+    },
+    "-0.8deg": {
+      "v1": {
+        "fall_pct": 0.0,
+        "th_std_deg": 0.8434377032033356,
+        "al_rms_deg": 41.81853900522684,
+        "true_lock_pct": 4.02734375,
+        "sustain_100ms_pct": 0.0,
+        "sustain_200ms_pct": 0.0,
+        "sustain_500ms_pct": 0.0,
+        "mean_streak_ms": 1.0734228113078528,
+        "max_streak_ms": 3.8125,
+        "best_env_streak_ms": 9.0,
+        "cross14_hz": 62.734375
+      },
+      "v2": {
+        "fall_pct": 0.0,
+        "th_std_deg": 1.7098395057686364,
+        "al_rms_deg": 4.601371620533105,
+        "true_lock_pct": 45.44921875,
+        "sustain_100ms_pct": 42.146484375,
+        "sustain_200ms_pct": 40.646484375,
+        "sustain_500ms_pct": 35.4921875,
+        "mean_streak_ms": 506.2545351500196,
+        "max_streak_ms": 1277.125,
+        "best_env_streak_ms": 3200.0,
+        "cross14_hz": 60.05859375
+      }
+    },
+    "+0.0deg": {
+      "v1": {
+        "fall_pct": 0.0,
+        "th_std_deg": 0.15069498957382482,
+        "al_rms_deg": 0.2645376214257328,
+        "true_lock_pct": 33.419921875,
+        "sustain_100ms_pct": 0.0,
+        "sustain_200ms_pct": 0.0,
+        "sustain_500ms_pct": 0.0,
+        "mean_streak_ms": 2.16785410585123,
+        "max_streak_ms": 11.3125,
+        "best_env_streak_ms": 18.0,
+        "cross14_hz": 309.1015625
+      },
+      "v2": {
+        "fall_pct": 0.0,
+        "th_std_deg": 1.9712812992285114,
+        "al_rms_deg": 5.364882008215257,
+        "true_lock_pct": 35.076171875,
+        "sustain_100ms_pct": 31.01171875,
+        "sustain_200ms_pct": 28.98828125,
+        "sustain_500ms_pct": 26.93359375,
+        "mean_streak_ms": 796.1280519583042,
+        "max_streak_ms": 966.4375,
+        "best_env_streak_ms": 3200.0,
+        "cross14_hz": 69.12109375
+      }
+    },
+    "+0.8deg": {
+      "v1": {
+        "fall_pct": 0.0,
+        "th_std_deg": 0.8744489338181941,
+        "al_rms_deg": 27.622815428372466,
+        "true_lock_pct": 10.26953125,
+        "sustain_100ms_pct": 0.0,
+        "sustain_200ms_pct": 0.0,
+        "sustain_500ms_pct": 0.0,
+        "mean_streak_ms": 1.6666103809083261,
+        "max_streak_ms": 7.0625,
+        "best_env_streak_ms": 13.0,
+        "cross14_hz": 115.25390625
+      },
+      "v2": {
+        "fall_pct": 0.0,
+        "th_std_deg": 2.51603081448014,
+        "al_rms_deg": 6.745409555280886,
+        "true_lock_pct": 32.259765625,
+        "sustain_100ms_pct": 30.126953125,
+        "sustain_200ms_pct": 29.333984375,
+        "sustain_500ms_pct": 24.81640625,
+        "mean_streak_ms": 433.38581444248643,
+        "max_streak_ms": 955.375,
+        "best_env_streak_ms": 3200.0,
+        "cross14_hz": 69.609375
+      }
+    },
+    "+1.5deg": {
+      "v1": {
+        "fall_pct": 0.0,
+        "th_std_deg": 0.18749413643095203,
+        "al_rms_deg": 100.78253481509493,
+        "true_lock_pct": 0.0,
+        "sustain_100ms_pct": 0.0,
+        "sustain_200ms_pct": 0.0,
+        "sustain_500ms_pct": 0.0,
+        "mean_streak_ms": 0.0,
+        "max_streak_ms": 0.0,
+        "best_env_streak_ms": 0.0,
+        "cross14_hz": 20.390625
+      },
+      "v2": {
+        "fall_pct": 0.0,
+        "th_std_deg": 2.120902348790504,
+        "al_rms_deg": 6.030248447007956,
+        "true_lock_pct": 34.75390625,
+        "sustain_100ms_pct": 32.318359375,
+        "sustain_200ms_pct": 31.52734375,
+        "sustain_500ms_pct": 26.533203125,
+        "mean_streak_ms": 372.4414784143748,
+        "max_streak_ms": 1016.8125,
+        "best_env_streak_ms": 3200.0,
+        "cross14_hz": 67.08984375
+      }
+    },
+    "+2.2deg": {
+      "v1": {
+        "fall_pct": 0.0,
+        "th_std_deg": 0.1578690691356123,
+        "al_rms_deg": 145.33178708952056,
+        "true_lock_pct": 0.0,
+        "sustain_100ms_pct": 0.0,
+        "sustain_200ms_pct": 0.0,
+        "sustain_500ms_pct": 0.0,
+        "mean_streak_ms": 0.0,
+        "max_streak_ms": 0.0,
+        "best_env_streak_ms": 0.0,
+        "cross14_hz": 14.21875
+      },
+      "v2": {
+        "fall_pct": 0.0,
+        "th_std_deg": 2.4530134366499996,
+        "al_rms_deg": 7.501497143666384,
+        "true_lock_pct": 22.50390625,
+        "sustain_100ms_pct": 19.55078125,
+        "sustain_200ms_pct": 16.677734375,
+        "sustain_500ms_pct": 10.537109375,
+        "mean_streak_ms": 19.727570831029375,
+        "max_streak_ms": 489.125,
+        "best_env_streak_ms": 1546.0,
+        "cross14_hz": 84.70703125
+      }
+    }
+  }
+}

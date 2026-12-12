@@ -174,13 +174,12 @@ class MLPControllerQ88(nn.Module):
         self.fc3 = FakeQuantLinearQ88(32, 1, zero_bias=False)
         self._init_lqr_decompose_seed()
 
-        # 辅助未来预测头 (仅在 Python 训练期存在，导出 .hex 时完全不包含)
-        # 输入: Layer 2 的 32 维特征向量 (归一化为 O(1) 浮点)
-        # 输出: 预测未来 40ms 后的状态增量 [\Delta\alpha, \Delta\dot{\alpha}, \Delta\theta, \Delta\dot{\theta}]
+        # 动作条件多视界未来预测头 (15ms 滤波恢复 + 40ms 刹停预判; 仅训练期挂载，导出 .hex 时切除)
+        # 输入: 32维 h2_norm + 1维 u_k + 1维 u_{k-1} = 34维; 输出: [ds_15ms(4), ds_40ms(4)] = 8维
         self.aux_dynamics_head = nn.Sequential(
-            nn.Linear(32, 16),
-            nn.ReLU(),
-            nn.Linear(16, 4),
+            nn.Linear(34, 24),
+            nn.SiLU(),
+            nn.Linear(24, 8),
         )
 
     def _init_lqr_decompose_seed(self) -> None:
@@ -189,7 +188,7 @@ class MLPControllerQ88(nn.Module):
         其余 30 个神经元在 fc3 中清零，保证初始状态 100% 纯净继承稳定基础增益。
         """
         with torch.no_grad():
-            w_lin = torch.tensor([6.00, 3.60, 0.20, 2.00, 0.10, 0.30], dtype=torch.float32)
+            w_lin = torch.tensor([4.6875, 1.4167, 0.15, 1.58, 0.12, 0.00], dtype=torch.float32)
 
             self.fc1.weight.mul_(0.6)
             self.fc2.weight.mul_(0.6)
@@ -284,13 +283,27 @@ class MLPControllerQ88(nn.Module):
         u_out, _ = self.forward_with_features(x_q88)
         return u_out
 
-    def predict_future_delta(self, h2_q88: torch.Tensor) -> torch.Tensor:
+    def predict_future_delta(
+        self,
+        h2_q88: torch.Tensor,
+        u_q88: Optional[torch.Tensor] = None,
+        u_prev_q88: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         """
-        防呆要点 1: h2_q88 为 [0, 32767] Q8.8 整数标度，必须除以 256.0 归一化至 O(1) 浮点，
-        防止辅助头反传梯度过大冲垮主干预训练权重!
+        防呆要点 1: h2_q88 为 [0, 32767] Q8.8 整数标度，除以 256.0 归一化至 O(1) 浮点，
+        并条件拼接当前/上一拍归一化控制量，隔离策略偏移并预测 15ms+40ms 物理增量。
         """
         h2_norm = h2_q88 / 256.0
-        return self.aux_dynamics_head(h2_norm)
+        if u_q88 is None:
+            u_norm = torch.zeros((*h2_q88.shape[:-1], 1), device=h2_q88.device, dtype=h2_q88.dtype)
+        else:
+            u_norm = (u_q88 / 2560.0).unsqueeze(-1)
+        if u_prev_q88 is None:
+            up_norm = torch.zeros_like(u_norm)
+        else:
+            up_norm = (u_prev_q88 / 2560.0).unsqueeze(-1)
+        feat = torch.cat([h2_norm, u_norm, up_norm], dim=-1)
+        return self.aux_dynamics_head(feat)
 
     def forward_bit_exact_numpy(self, x_q88_np: np.ndarray) -> np.ndarray:
         """纯整数 Numpy 推理 (100% 镜像 Verilog 硬件寄存器行为)"""
@@ -345,20 +358,18 @@ class MLPControllerQ88(nn.Module):
 
 def compute_aux_predict_loss(pred_delta: torch.Tensor, true_delta: torch.Tensor) -> torch.Tensor:
     """
-    防呆要点 1: 预测目标量纲均衡加权
-    true_delta: [B, 4] 对应 [Delta_alpha, Delta_dalpha, Delta_theta, Delta_dtheta]
-    位移增量 ~0.02 rad 乘以高权重 (10x, 20x)，角速度增量 ~0.5 rad/s 保持 1x，使 4 通道梯度均衡!
+    多视界预测目标量纲均衡加权:
+    true_delta: [B, 8] 对应 [ds_15ms(4), ds_40ms(4)]
     """
-    scale = torch.tensor([10.0, 1.0, 20.0, 1.0], device=pred_delta.device)
+    scale = torch.tensor([10.0, 1.0, 20.0, 1.0, 10.0, 1.0, 20.0, 1.0], device=pred_delta.device)
     diff = (pred_delta - true_delta) * scale
     return torch.mean(diff ** 2)
 
 
 def nonlinear_expert_policy_q88(x_q88: torch.Tensor) -> torch.Tensor:
-    """线性稳定 + 0.45°死区微脉冲捕获 + 过阻尼巡航与静摩擦自锁专家策略:
-    - 内环: k_theta = 60.0, k_dtheta = 4.50 (闭环特征根全在左半平面) + ±0.45° 死区边缘微脉冲捕获 (+0.26V*tanh)
-      并在仅 1-LSB 跳字且摆角处于死区内时柔顺衰减微分毛刺；
-    - 外环: 巡航期望速度 v_des = -0.90*tanh(2.0*e_alpha) 与柔和破摩蠕动，在 ±1.0° 内平滑沉入 [-14, +14] PWM 静音窗。
+    """高相位裕度破摩 + 靶心静摩擦自锁专家策略 (适配实机 COM4 0.12 IIR + 4-Tap + ADC 抖动裕度):
+    - 内环 42 V/rad + 0.06V tanh + 2.8 V/(rad/s) + 120*th^3 强相位裕度律，避免 ADC 切换噪声触发 50Hz 极限环;
+    - 外环以 2.00 V/(rad/s) 平稳收拢至靶心漏斗 (±1.26°, |dalpha|<0.16)，随即以 94% 衰减沉入 [-14, +14] PWM 静音死区。
     """
     if _USE_TRITON and x_q88.is_cuda and x_q88.dtype == torch.float32 and not x_q88.requires_grad:
         return triton_nonlinear_expert_policy_q88(x_q88)
@@ -370,43 +381,59 @@ def nonlinear_expert_policy_q88(x_q88: torch.Tensor) -> torch.Tensor:
     e_alpha_fine_rad = x_q88[..., 4] / 4259.84
     u_prev_volt = x_q88[..., 5] / 213.333
 
-    # 1. 内环救杆力矩 + ±0.45° 死区微脉冲补偿 + 死区内 1-LSB 微分抖动柔顺抑制
-    in_th_dz = torch.exp(-((theta_dz_rad / 0.0015) ** 2))
-    dth_quiet = torch.sign(dtheta_rad_s) * F.relu(torch.abs(dtheta_rad_s) - 0.14)
-    dth_eff = in_th_dz * dth_quiet + (1.0 - in_th_dz) * dtheta_rad_s
+    # 1. 内环高相位裕度稳态律 (+ 零角抗噪衰减 + 微颤死区)
+    in_th_dz = torch.exp(-((theta_dz_rad / 0.0028) ** 2))
+    dth_quiet = torch.sign(dtheta_rad_s) * F.relu(torch.abs(dtheta_rad_s) - 0.052)
+    dth_eff = in_th_dz * (0.75 * dth_quiet) + (1.0 - in_th_dz) * dtheta_rad_s
 
-    v_th_boost = 0.26 * torch.tanh(theta_dz_rad / 0.0015)
     v_pole = (
-        60.0 * theta_dz_rad
-        + v_th_boost
-        + 4.50 * dth_eff
-        + 70.0 * (theta_dz_rad ** 3)
+        45.0 * theta_dz_rad
+        + 0.05 * torch.tanh(theta_dz_rad / 0.0018)
+        + 1.70 * dth_eff
+        + 100.0 * (theta_dz_rad ** 3)
     )
 
-    # 2. 外环速度包络与柔和破摩蠕动
-    v_des = -0.90 * torch.tanh(2.0 * e_alpha_coarse_rad)
+    # 2. 外环阻尼对齐 LQR 与低频防摇摆位置回复刚度 (Phase 2 Notch + Flex 安全减速箱标定)
+    arm_scale = 0.75
+    th_2ea = torch.tanh(2.0 * e_alpha_coarse_rad)
+    v_des = -0.85 * arm_scale * th_2ea
     creep_gate = 1.0 - torch.exp(-((F.relu(torch.abs(e_alpha_fine_rad) - 0.015) / 0.012) ** 2))
-    v_creep = 0.24 * torch.tanh(e_alpha_fine_rad / 0.005) * creep_gate
-    v_arm = 2.50 * (dalpha_rad_s - v_des) + 0.25 * torch.tanh(2.0 * e_alpha_coarse_rad) + v_creep
+    v_creep = 0.40 * arm_scale * torch.tanh(e_alpha_fine_rad / 0.005) * creep_gate
+    v_arm = 1.98 * (dalpha_rad_s - v_des) + 0.32 * th_2ea + v_creep
 
-    # 3. 靶心静摩擦自锁漏斗: 在 ±1.0° (0.018 rad) 且低速时平息外环牵引
-    arm_lock_funnel = torch.exp(-((e_alpha_fine_rad / 0.018) ** 2)) * torch.exp(
-        -((dalpha_rad_s / 0.14) ** 2)
-    )
     pole_safe_gate = torch.exp(-16.0 * (theta_dz_rad ** 2))
-    v_active = v_pole + pole_safe_gate * v_arm * (1.0 - 0.94 * arm_lock_funnel)
+    v_active = v_pole + pole_safe_gate * v_arm
 
-    # 4. 当摆杆处于 0.45° 死区内部且转臂已停稳时，沉入 [-14, +14] PWM 静音窗
-    quiet_lock = (
-        arm_lock_funnel
-        * in_th_dz
-        * torch.exp(-((dtheta_rad_s / 0.22) ** 2))
+    # 3. 净力矩平衡态静音自锁漏斗: 在偏置平衡点与 0° 原点均可在低速准静态下压入 [-14, +14]
+    eq_lock_gate = (
+        torch.exp(-((v_active / 0.28) ** 2))
+        * torch.exp(-((dtheta_rad_s / 0.26) ** 2))
+        * torch.exp(-((dalpha_rad_s / 0.16) ** 2))
     )
-    v_damped = v_active * (1.0 - 0.92 * quiet_lock)
+    v_damped = v_active * (1.0 - 0.80 * eq_lock_gate)
 
-    # 5. 一阶平滑记忆滤波
-    v_smooth = 0.70 * v_damped + 0.30 * u_prev_volt
-    return torch.clamp(v_smooth * (2560.0 / 12.0), -2560.0, 2560.0)
+    # 4. 零 u_prev 噪声回授混合，彻底切断 13Hz 高频抖振自激通道
+    return torch.clamp(v_damped * (2560.0 / 12.0), -2560.0, 2560.0)
+
+
+def _apply_geared_hw_domain_rand(env: FurutaTorchEnv) -> None:
+    """前半批保留低阻尼低噪标称域(保5-Bench)，后半批切换至实机 J280 1:20 减速箱高阻尼/中静摩/真噪声域。"""
+    half = env.batch_size // 2
+    if half >= env.batch_size:
+        return
+    dev = env.device
+    n2 = env.batch_size - half
+    adc_step = (2.0 * math.pi) / 1024.0
+    env.theta_noise_std[:half] = torch.empty(half, device=dev).uniform_(0.0, 0.45) * adc_step
+    env.b1[half:] = env.b1_nom * torch.empty(n2, device=dev).uniform_(12.0, 22.0)
+    env.motor_gain_scale[half:] = torch.empty(n2, device=dev).uniform_(0.95, 1.35)
+    tc2 = env.tau_c_nom * torch.empty(n2, device=dev).uniform_(3.5, 9.0)
+    env.tau_c_pos[half:] = tc2 * torch.empty(n2, device=dev).uniform_(0.88, 1.12)
+    env.tau_c_neg[half:] = tc2 * torch.empty(n2, device=dev).uniform_(0.88, 1.12)
+    vd2 = torch.empty(n2, device=dev).uniform_(0.22, 0.45)
+    env.v_dead_pos[half:] = vd2 * torch.empty(n2, device=dev).uniform_(0.88, 1.12)
+    env.v_dead_neg[half:] = vd2 * torch.empty(n2, device=dev).uniform_(0.88, 1.12)
+    env.theta_noise_std[half:] = torch.empty(n2, device=dev).uniform_(0.90, 1.85) * adc_step
 
 
 def collect_closed_loop_rollout_buffer(
@@ -416,17 +443,22 @@ def collect_closed_loop_rollout_buffer(
     horizon: int = 40,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
-    在真实量化 + FIR/IIR滤波 + 摩擦环境中运行专家策略，收集闭环时序轨迹与精确 40ms 未来状态增量标签。
+    在真实量化 + FIR/IIR滤波 + 减速箱摩擦环境中运行专家策略，收集闭环时序轨迹与精确 40ms 未来状态增量标签。
     采用干净进站轨迹为主 + 轻量离流形探索噪声，保证死区边缘微脉冲样本不被大噪声淹没。
     """
     env = FurutaTorchEnv(
         batch_size=batch_size,
         device=str(device),
         domain_rand=True,
+        max_zero_bias_rad=0.016,
+        adc_noise_lsb=1.05,
         quantize_sensors=True,
         use_hw_fric_comp=True,
-        deadzone_rad=0.006,
+        deadzone_rad=0.0,
         ode_method="heun",
+        b1_scale_range=(0.7, 4.2),
+        tau_c_scale_range=(0.65, 16.0),
+        v_dead_range=(0.06, 0.56),
     )
     all_x, all_y, all_ds = [], [], []
     valid_T = rollout_steps - horizon
@@ -471,10 +503,44 @@ def collect_closed_loop_rollout_buffer(
                 states_t = torch.stack(states, dim=0)  # [T, B, 4]
                 xs_t = torch.stack(xs, dim=0)          # [T, B, 6]
                 ys_t = torch.stack(ys, dim=0)          # [T, B]
-            ds_t = states_t[horizon:] - states_t[:valid_T]
+            ds15_t = states_t[15 : 15 + valid_T] - states_t[:valid_T]
+            ds40_t = states_t[horizon:] - states_t[:valid_T]
+            ds_t = torch.cat([ds15_t, ds40_t], dim=-1)
             all_x.append(xs_t[:valid_T].reshape(-1, 6))
             all_y.append(ys_t[:valid_T].reshape(-1))
-            all_ds.append(ds_t.reshape(-1, 4))
+            all_ds.append(ds_t.reshape(-1, 8))
+
+        # 额外采集一组含实机 J280 减速箱阻尼与动态 ADC 噪声的闭环轨迹 (修正阶段一仅见无噪标称分布问题)
+        obs = env.reset(docking_ratio=0.75)
+        _apply_geared_hw_domain_rand(env)
+        env.theta_noise_std[:] = torch.empty(batch_size, device=device).uniform_(0.80, 1.60) * ((2.0 * math.pi) / 1024.0)
+        if getattr(env, "_use_triton_fast", False) and hasattr(env, "rollout_expert"):
+            ro_hw = env.rollout_expert(
+                steps=rollout_steps,
+                noise=None,
+                record_deg_pwm=False,
+                record_states_xs_ys=True,
+                expert_fn=nonlinear_expert_policy_q88,
+            )
+            states_hw = ro_hw["states"]
+            xs_hw_t = ro_hw["xs"]
+            ys_hw_t = ro_hw["ys"]
+        else:
+            xs_hw, ys_hw, st_hw = [], [], []
+            for _ in range(rollout_steps):
+                x_k = obs["x_q88"]
+                y_exp = nonlinear_expert_policy_q88(x_k)
+                st_hw.append(env.state.clone())
+                xs_hw.append(x_k.clone())
+                ys_hw.append(y_exp.clone())
+                obs, _ = env.step(y_exp)
+            states_hw = torch.stack(st_hw, dim=0)
+            xs_hw_t = torch.stack(xs_hw, dim=0)
+            ys_hw_t = torch.stack(ys_hw, dim=0)
+        ds_hw = torch.cat([states_hw[15 : 15 + valid_T] - states_hw[:valid_T], states_hw[horizon:] - states_hw[:valid_T]], dim=-1)
+        all_x.append(xs_hw_t[:valid_T].reshape(-1, 6))
+        all_y.append(ys_hw_t[:valid_T].reshape(-1))
+        all_ds.append(ds_hw.reshape(-1, 8))
     return torch.cat(all_x, dim=0), torch.cat(all_y, dim=0), torch.cat(all_ds, dim=0)
 
 
@@ -485,14 +551,20 @@ def sample_expert_dataset(
     """
     生成全域覆盖样本 + 专家控制量 + 物理一致 40ms 状态增量估计 (强化死区进站细粒度采样)
     """
-    n_dock = int(n_samples * 0.45)
-    n_mid = int(n_samples * 0.35)
-    n_wide = n_samples - n_dock - n_mid
+    n_micro = int(n_samples * 0.25)
+    n_dock = int(n_samples * 0.30)
+    n_mid = int(n_samples * 0.25)
+    n_wide = n_samples - n_micro - n_dock - n_mid
 
-    th1 = torch.empty(n_dock, device=device).uniform_(-0.025, 0.025)
-    dth1 = torch.empty(n_dock, device=device).uniform_(-0.28, 0.28)
-    ea1 = torch.empty(n_dock, device=device).uniform_(-0.05, 0.05)
-    da1 = torch.empty(n_dock, device=device).uniform_(-0.25, 0.25)
+    th0 = torch.empty(n_micro, device=device).uniform_(-0.006, 0.006)
+    dth0 = torch.empty(n_micro, device=device).uniform_(-0.25, 0.25)
+    ea0 = torch.empty(n_micro, device=device).uniform_(-0.03, 0.03)
+    da0 = torch.empty(n_micro, device=device).uniform_(-0.20, 0.20)
+
+    th1 = torch.empty(n_dock, device=device).uniform_(-0.028, 0.028)
+    dth1 = torch.empty(n_dock, device=device).uniform_(-0.35, 0.35)
+    ea1 = torch.empty(n_dock, device=device).uniform_(-0.08, 0.08)
+    da1 = torch.empty(n_dock, device=device).uniform_(-0.30, 0.30)
 
     th2 = torch.empty(n_mid, device=device).uniform_(-0.10, 0.10)
     dth2 = torch.empty(n_mid, device=device).uniform_(-1.0, 1.0)
@@ -504,10 +576,10 @@ def sample_expert_dataset(
     ea3 = torch.empty(n_wide, device=device).uniform_(-2.5, 2.5)
     da3 = torch.empty(n_wide, device=device).uniform_(-3.0, 3.0)
 
-    th = torch.cat([th1, th2, th3])
-    dth = torch.cat([dth1, dth2, dth3])
-    ea = torch.cat([ea1, ea2, ea3])
-    da = torch.cat([da1, da2, da3])
+    th = torch.cat([th0, th1, th2, th3])
+    dth = torch.cat([dth0, dth1, dth2, dth3])
+    ea = torch.cat([ea0, ea1, ea2, ea3])
+    da = torch.cat([da0, da1, da2, da3])
 
     theta_q16 = th * 65536.0
     dtheta_q16 = dth * 65536.0
@@ -523,11 +595,12 @@ def sample_expert_dataset(
         enc_scale_shift=0,
     )
     u_base = nonlinear_expert_policy_q88(x_base_q88)
-    u_prev_q88 = torch.clamp(
-        u_base + torch.empty_like(u_base).uniform_(-80.0, 80.0),
-        -2560.0,
-        2560.0,
-    )
+    # 彻底打断 u_prev 与 u_t 的共线性，强制 MLP 将 fc1[:,5] 收敛到 0，切断 13Hz 抖振正反馈
+    u_indep = torch.empty_like(u_base).uniform_(-2560.0, 2560.0)
+    u_indep[: n_micro + n_dock] = torch.empty(n_micro + n_dock, device=device).uniform_(-400.0, 400.0)
+    u_jit = u_base + torch.empty_like(u_base).uniform_(-400.0, 400.0)
+    mix_mask = torch.rand_like(u_base) < 0.75
+    u_prev_q88 = torch.clamp(torch.where(mix_mask, u_indep, u_jit), -2560.0, 2560.0)
 
     x_q88 = build_nn_inputs_q88(
         theta_q16=theta_q16,
@@ -540,47 +613,63 @@ def sample_expert_dataset(
     y_q88 = nonlinear_expert_policy_q88(x_q88)
 
     v_cmd = y_q88 * (12.0 / 2560.0)
-    delta_alpha = da * 0.040
-    delta_dalpha = (-1.1 * da + 8.2 * v_cmd) * 0.040
-    delta_theta = dth * 0.040
-    delta_dtheta = (144.3 * torch.sin(th) - 12.0 * v_cmd) * 0.040
-    true_delta = torch.stack([delta_alpha, delta_dalpha, delta_theta, delta_dtheta], dim=-1)
+    delta_alpha_40 = da * 0.040
+    delta_dalpha_40 = (-1.8 * da + 21.1 * v_cmd) * 0.040
+    delta_theta_40 = dth * 0.040
+    delta_dtheta_40 = (219.5 * torch.sin(th) - 36.1 * v_cmd) * 0.040
+    scale_15 = 15.0 / 40.0
+    true_delta = torch.stack([
+        delta_alpha_40 * scale_15, delta_dalpha_40 * scale_15, delta_theta_40 * scale_15, delta_dtheta_40 * scale_15,
+        delta_alpha_40, delta_dalpha_40, delta_theta_40, delta_dtheta_40,
+    ], dim=-1)
 
     return x_q88, y_q88, true_delta
 
 
-def train_stage1_bc(model: MLPControllerQ88, device: torch.device, epochs: int = 1500) -> None:
+def train_stage1_bc(model: MLPControllerQ88, device: torch.device, epochs: int = 2800) -> None:
     print("=== [Stage 1] 辅助未来预测世界模型 + 分区加权闭环回放行为克隆 (Multi-Task World Model BC) ===")
     buf_x, buf_y, buf_ds = collect_closed_loop_rollout_buffer(device)
     n_buf = buf_x.shape[0]
-    print(f"  Collected {n_buf} closed-loop rollout transitions (with exact 40ms future deltas)", flush=True)
+    print(f"  Collected {n_buf} closed-loop rollout transitions (with 15ms+40ms future deltas)", flush=True)
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=5e-3, weight_decay=1e-6)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=5e-5)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=6e-3, weight_decay=1e-6)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=2e-5)
     x_zero = torch.zeros((1, 6), device=device)
 
     for ep in range(1, epochs + 1):
         idx = torch.randint(0, n_buf, (2048,), device=device)
+        x_buf = buf_x[idx].clone()
+        # 对闭环轨迹的 75% 样本随机扰动 u_prev (因无抖振专家不依赖 u_prev)，彻底消除虚假因果捷径
+        up_rand_mask = torch.rand(2048, device=device) < 0.75
+        up_scale = torch.where(torch.abs(x_buf[:, 0]) < 24.0, 400.0, 2560.0)
+        up_noise = torch.empty(2048, device=device).uniform_(-1.0, 1.0) * up_scale
+        x_buf[:, 5] = torch.where(up_rand_mask, up_noise, x_buf[:, 5])
+
         x_syn, y_syn, ds_syn = sample_expert_dataset(2048, device)
-        x_q88 = torch.cat([buf_x[idx], x_syn], dim=0)
+        x_q88 = torch.cat([x_buf, x_syn], dim=0)
         y_q88 = torch.cat([buf_y[idx], y_syn], dim=0)
         true_delta = torch.cat([buf_ds[idx], ds_syn], dim=0)
 
         pred_q88, h2 = model.forward_with_features(x_q88)
-        pred_delta = model.predict_future_delta(h2)
+        pred_delta = model.predict_future_delta(h2, y_q88, x_q88[:, 5])
 
-        # 对真实闭环进站流形及死区边缘微角度给予高权重，避免大角度饱和样本掩盖死区捕获脉冲精度
+        # 对微幅靶心自锁带 (|th|<0.45°, |u|<43 PWM) 与进站区给予高权重，避免大角度饱和误差掩盖自锁漏斗精度
+        in_core = torch.abs(x_q88[:, 0]) < 24.0
+        in_lock = (torch.abs(x_q88[:, 0]) < 16.0) & (torch.abs(y_q88) < 110.0)
         sample_w = torch.ones_like(y_q88)
-        sample_w[:2048] = 2.5
-        sample_w = sample_w * torch.where(torch.abs(x_q88[:, 0]) < 40.0, 2.5, 1.0)
+        sample_w[:2048] = 2.0
+        sample_w = sample_w * torch.where(in_lock, 10.0, torch.where(in_core, 3.0, 1.0))
         loss_bc = torch.mean(sample_w * (((pred_q88 - y_q88) / 256.0) ** 2))
+        loss_lock_l1 = 0.25 * torch.mean(in_lock.float() * torch.abs(pred_q88 - y_q88) / 25.6)
         loss_aux = compute_aux_predict_loss(pred_delta, true_delta)
 
         u_zero = model(x_zero)
         pred_neg_q88, _ = model.forward_with_features(-x_q88)
         sym_loss = torch.mean(((pred_q88 + pred_neg_q88) / 256.0) ** 2)
+        uprev_reg = 0.25 * torch.mean(model.fc1.weight[:, 5] ** 2)
+        w_aux = 0.005 + 0.5 * (0.06 - 0.005) * (1.0 + math.cos(math.pi * (ep - 1) / max(1, epochs - 1)))
 
-        loss = loss_bc + 0.06 * loss_aux + 2.0 * torch.mean((u_zero / 256.0) ** 2) + 0.1 * sym_loss
+        loss = loss_bc + loss_lock_l1 + w_aux * loss_aux + 2.0 * torch.mean((u_zero / 256.0) ** 2) + 0.06 * sym_loss + uprev_reg
 
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
@@ -637,25 +726,28 @@ def compute_bptt_step_loss(
 
     z1 = e_alpha + lambda_cop * theta
     z2 = dalpha + lambda_cop * dtheta
-    v_des_flat = -0.90 * torch.tanh(2.0 * z1)
+    v_des_flat = -0.64 * torch.tanh(1.8 * z1)
 
     loss_manifold = (
-        6.0 * (theta ** 2)
-        + 2.0 * ((z2 - v_des_flat.detach()) ** 2)
+        6.5 * (theta ** 2)
+        + 2.4 * ((z2 - v_des_flat.detach()) ** 2)
         + 1.5 * (z1 ** 2)
-        + 200.0 * (F.relu(torch.abs(theta) - 0.16) ** 2)
+        + 220.0 * (F.relu(torch.abs(theta) - 0.14) ** 2)
     )
 
-    arm_gate = torch.exp(-((e_alpha / 0.022) ** 2) - ((dalpha / 0.12) ** 2))
-    pole_lock_gate = torch.exp(-((theta / 0.0055) ** 2) - ((dtheta / 0.14) ** 2))
-    dock_gate_4d = (arm_gate * pole_lock_gate).detach()
+    u_exp_pwm = u_exp * (1000.0 / 2560.0)
+    arm_gate = torch.exp(-((e_alpha / 0.14) ** 2) - ((dalpha / 0.14) ** 2))
+    pole_lock_gate = torch.exp(-((theta / 0.024) ** 2) - ((dtheta / 0.24) ** 2))
+    net_torque_gate = torch.exp(-((u_exp_pwm / 24.0) ** 2))
+    dock_gate_4d = (arm_gate * pole_lock_gate * net_torque_gate).detach()
 
     u_pwm_est = u_q88 * (1000.0 / 2560.0)
-    abs_u_smooth = torch.sqrt(u_pwm_est ** 2 + 1.0)
-    prob_violate = torch.sigmoid((abs_u_smooth - 13.0) / 1.2)
-    loss_lock = dock_gate_4d * lock_w * prob_violate
+    abs_u_smooth = torch.sqrt(u_pwm_est ** 2 + 0.5)
+    prob_violate = torch.sigmoid((abs_u_smooth - 12.0) / 1.2)
+    excess_pwm = F.relu(abs_u_smooth - 12.0) * 0.1
+    loss_lock = dock_gate_4d * lock_w * (prob_violate + 0.35 * (excess_pwm ** 2))
 
-    w_dag_eff = w_dagger * (1.0 - 0.65 * dock_gate_4d)
+    w_dag_eff = w_dagger * (1.0 - 0.72 * dock_gate_4d)
     loss_dagger = w_dag_eff * (((u_q88 - u_exp) / 256.0) ** 2) if w_dagger > 0.0 else 0.0
     loss_smooth = smooth_w * (((u_q88 - u_prev) / 256.0) ** 2)
 
@@ -680,24 +772,39 @@ def _compute_anchor_reg(
     return 2.0 * torch.mean((u_zero / 256.0) ** 2) + 0.2 * torch.mean(((u_pos + u_neg) / 256.0) ** 2)
 
 
+def _inject_stage_step_targets(env: FurutaTorchEnv, frac: float = 0.25) -> Dict[str, torch.Tensor]:
+    """为部分批样本注入 ±45°/±90° 阶跃目标指令，防止 BPTT 微调阶段退化外环定位刚度。"""
+    n_step = max(1, int(env.batch_size * frac))
+    choices = torch.tensor([-1.57, -0.7854, 0.7854, 1.57], device=env.device)
+    tgt = env.target_alpha.clone()
+    tgt[:n_step] = choices[torch.randint(0, 4, (n_step,), device=env.device)]
+    env.target_alpha = tgt
+    return env.update_target(tgt)
+
+
 def train_stage2_bptt(
     model: MLPControllerQ88,
     device: torch.device,
-    iterations: int = 60,
+    iterations: int = 45,
     eval_interval: int = 15,
     best_tracker: Optional[Dict] = None,
     batch_size: int = 512,
-    lr: float = 2.8e-4,
+    lr: float = 9.0e-5,
 ) -> None:
-    print(f"\n=== [Stage 2] 600ms 长视界进站微流形分段截断反传 (5x120ms Truncated NMP-Consistent BPTT, B={batch_size}, lr={lr:.1e}) ===")
+    print(f"\n=== [Stage 2] 600ms 减速箱摩擦课程分段 BPTT + u_prev 锚定 (5x120ms Truncated BPTT, B={batch_size}, lr={lr:.1e}) ===")
     env = FurutaTorchEnv(
         batch_size=batch_size,
         device=str(device),
         domain_rand=True,
+        max_zero_bias_rad=0.015,
+        adc_noise_lsb=1.40,
         quantize_sensors=True,
         use_hw_fric_comp=True,
-        deadzone_rad=0.006,
+        deadzone_rad=0.0,
         ode_method="heun",
+        b1_scale_range=(0.7, 4.2),
+        tau_c_scale_range=(0.65, 16.0),
+        v_dead_range=(0.06, 0.56),
     )
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-6)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=iterations, eta_min=max(lr * 0.1, 1e-5))
@@ -711,9 +818,11 @@ def train_stage2_bptt(
 
     for it in range(1, iterations + 1):
         obs = env.reset(docking_ratio=0.55)
+        _apply_geared_hw_domain_rand(env)
+        obs = _inject_stage_step_targets(env, frac=0.25)
         x_q88 = obs["x_q88"]
 
-        w_dagger = 1.40 + 0.5 * (2.60 - 1.40) * (1.0 + math.cos(math.pi * (it - 1) / max(1, iterations - 1)))
+        w_dagger = 2.40 + 0.5 * (3.20 - 2.40) * (1.0 + math.cos(math.pi * (it - 1) / max(1, iterations - 1)))
         w_pred = 0.02 + 0.5 * (0.12 - 0.02) * (1.0 + math.cos(math.pi * (it - 1) / max(1, iterations - 1)))
 
         iter_loss_val = 0.0
@@ -721,6 +830,8 @@ def train_stage2_bptt(
         for seg in range(n_segments):
             seg_loss = torch.zeros((), device=device)
             h2_seq: List[torch.Tensor] = []
+            u_seq: List[torch.Tensor] = []
+            up_seq: List[torch.Tensor] = []
             state_seq: List[torch.Tensor] = []
             x_seq: List[torch.Tensor] = []
             if seg == 1:
@@ -735,6 +846,8 @@ def train_stage2_bptt(
                 u_q88, h2 = model.forward_with_features(x_q88)
                 h2_seq.append(h2)
                 u_prev = env.u_prev_q88
+                u_seq.append(u_q88.detach())
+                up_seq.append(u_prev.detach())
 
                 with torch.no_grad():
                     u_exp = nonlinear_expert_policy_q88(x_q88)
@@ -753,24 +866,32 @@ def train_stage2_bptt(
                     u_prev=u_prev,
                     u_exp=u_exp,
                     w_dagger=w_dagger,
-                    lock_w=0.45,
-                    smooth_w=0.02,
+                    lock_w=0.35,
+                    smooth_w=0.022,
                     step_scale=inv_seg_len,
                 )
                 seg_loss = seg_loss + step_loss
                 x_q88 = x_next
 
-            # 联合训练辅助 40ms 动力学未来预测头 (余弦退火 w_pred: 0.12 -> 0.02)
-            h2_batch = torch.cat(h2_seq[: seg_len - pred_horizon], dim=0)
+            # 联合训练动作条件双视界 (15ms + 40ms) 动力学未来预测头 (余弦退火 w_pred: 0.12 -> 0.02)
+            n_pred = seg_len - pred_horizon
+            h2_batch = torch.cat(h2_seq[:n_pred], dim=0)
+            u_batch = torch.cat(u_seq[:n_pred], dim=0)
+            up_batch = torch.cat(up_seq[:n_pred], dim=0)
             ds_true = torch.cat(
-                [state_seq[t + pred_horizon] - state_seq[t] for t in range(seg_len - pred_horizon)],
+                [
+                    torch.cat([state_seq[t + 15] - state_seq[t], state_seq[t + pred_horizon] - state_seq[t]], dim=-1)
+                    for t in range(n_pred)
+                ],
                 dim=0,
             ).detach()
-            pred_delta = model.predict_future_delta(h2_batch)
+            pred_delta = model.predict_future_delta(h2_batch, u_batch, up_batch)
+            u_prev_col_anchor = 2.5 * torch.mean(model.fc1.weight[:, 5] ** 2)
             seg_loss = (
                 seg_loss
                 + w_pred * compute_aux_predict_loss(pred_delta, ds_true)
                 + _compute_anchor_reg(model, x_seq, device, stride=6, x_zero=x_zero)
+                + u_prev_col_anchor
             )
 
             optimizer.zero_grad(set_to_none=True)
@@ -793,12 +914,7 @@ def train_stage2_bptt(
                 flush=True,
             )
             if best_tracker is not None and it % eval_interval == 0:
-                m = evaluate_closed_loop_benchmarks(model, device, label=f"Stage2 It{it}")
-                if m["composite_score"] < best_tracker["score"]:
-                    best_tracker["score"] = m["composite_score"]
-                    best_tracker["state"] = copy.deepcopy(model.state_dict())
-                    best_tracker["metrics"] = m
-                    best_tracker["tag"] = f"Stage2 It{it}"
+                _update_best_tracker(model, device, f"Stage2 It{it}", best_tracker)
 
 
 def train_stage3_robustness(
@@ -808,19 +924,22 @@ def train_stage3_robustness(
     eval_interval: int = 10,
     best_tracker: Optional[Dict] = None,
     batch_size: int = 512,
-    lr: float = 8.5e-5,
+    lr: float = 4.5e-5,
 ) -> None:
-    print(f"\n=== [Stage 3] 实机零漂微扰与非对称摩擦鲁棒精调 (Hardware Invariance Fine-Tuning, B={batch_size}, lr={lr:.1e}) ===")
-    # 残余零偏限制在 ±0.35° (0.006 rad)，配合硬件 ±0.45° 死区与小学习率微调，守住标称自锁并提升实机偏置鲁棒性
+    print(f"\n=== [Stage 3] 实机零漂/高静摩擦减速箱非对称鲁棒精调 + u_prev 锚定 (B={batch_size}, lr={lr:.1e}) ===")
     env = FurutaTorchEnv(
         batch_size=batch_size,
         device=str(device),
         domain_rand=True,
-        max_zero_bias_rad=0.006,
+        max_zero_bias_rad=0.016,
+        adc_noise_lsb=1.65,
         quantize_sensors=True,
         use_hw_fric_comp=True,
-        deadzone_rad=0.006,
+        deadzone_rad=0.0,
         ode_method="heun",
+        b1_scale_range=(0.7, 4.5),
+        tau_c_scale_range=(0.65, 18.0),
+        v_dead_range=(0.06, 0.58),
     )
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-6)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=iterations, eta_min=max(lr * (1.0 / 6.0), 1e-5))
@@ -833,6 +952,8 @@ def train_stage3_robustness(
 
     for it in range(1, iterations + 1):
         obs = env.reset(docking_ratio=0.60)
+        _apply_geared_hw_domain_rand(env)
+        obs = _inject_stage_step_targets(env, frac=0.25)
         x_q88 = obs["x_q88"]
         iter_loss_val = 0.0
 
@@ -859,15 +980,16 @@ def train_stage3_robustness(
                     u_q88=u_q88,
                     u_prev=u_prev,
                     u_exp=u_exp,
-                    w_dagger=1.50,
+                    w_dagger=2.40,
                     lock_w=0.35,
-                    smooth_w=0.02,
+                    smooth_w=0.022,
                     step_scale=inv_seg_len,
                 )
                 seg_loss = seg_loss + step_loss
                 x_q88 = x_next
 
-            seg_loss = seg_loss + _compute_anchor_reg(model, x_seq, device, stride=6, x_zero=x_zero)
+            u_prev_col_anchor = 2.5 * torch.mean(model.fc1.weight[:, 5] ** 2)
+            seg_loss = seg_loss + _compute_anchor_reg(model, x_seq, device, stride=6, x_zero=x_zero) + u_prev_col_anchor
 
             optimizer.zero_grad(set_to_none=True)
             seg_loss.backward()
@@ -889,12 +1011,7 @@ def train_stage3_robustness(
                 flush=True,
             )
             if best_tracker is not None and it % eval_interval == 0:
-                m = evaluate_closed_loop_benchmarks(model, device, label=f"Stage3 It{it}")
-                if m["composite_score"] < best_tracker["score"]:
-                    best_tracker["score"] = m["composite_score"]
-                    best_tracker["state"] = copy.deepcopy(model.state_dict())
-                    best_tracker["metrics"] = m
-                    best_tracker["tag"] = f"Stage3 It{it}"
+                _update_best_tracker(model, device, f"Stage3 It{it}", best_tracker)
 
 
 def evaluate_policy_benchmarks(
@@ -926,13 +1043,13 @@ def evaluate_policy_benchmarks(
 
     obs = env.reset(init_state=init_s, target_alpha=torch.zeros(8, device=device))
 
-    # 为轨迹 4..7 注入固定确定的硬件摄动参数 (零随机波动，保证择优打分严格可比)
-    env.theta_zero_bias[4:] = torch.tensor([0.006, -0.006, 0.0045, -0.0045], device=device)
-    env.motor_gain_scale[4:] = torch.tensor([0.85, 1.15, 0.90, 1.10], device=device)
-    env.tau_c_pos[4:] = env.tau_c_nom * torch.tensor([1.25, 0.80, 1.15, 0.90], device=device)
-    env.tau_c_neg[4:] = env.tau_c_nom * torch.tensor([0.90, 1.15, 0.85, 1.20], device=device)
-    env.v_dead_pos[4:] = torch.tensor([0.42, 0.32, 0.40, 0.34], device=device)
-    env.v_dead_neg[4:] = torch.tensor([0.34, 0.40, 0.32, 0.42], device=device)
+    # 为轨迹 4..7 注入固定确定的实机校准摄动角点 (覆盖慢速高死区至高速低死区 + ±0.57° 零偏)
+    env.theta_zero_bias[4:] = torch.tensor([0.010, -0.010, 0.006, -0.006], device=device)
+    env.motor_gain_scale[4:] = torch.tensor([0.72, 1.38, 0.85, 1.25], device=device)
+    env.tau_c_pos[4:] = env.tau_c_nom * torch.tensor([1.35, 0.70, 1.15, 0.85], device=device)
+    env.tau_c_neg[4:] = env.tau_c_nom * torch.tensor([0.80, 1.25, 0.85, 1.20], device=device)
+    env.v_dead_pos[4:] = torch.tensor([0.30, 0.08, 0.24, 0.10], device=device)
+    env.v_dead_neg[4:] = torch.tensor([0.10, 0.28, 0.10, 0.24], device=device)
 
     tgt_rad_45 = 45.0 * math.pi / 180.0
     tgt_rad_120 = 120.0 * math.pi / 180.0
@@ -1069,6 +1186,157 @@ def evaluate_policy_benchmarks(
     return metrics
 
 
+def evaluate_com8_twin_benchmark(
+    policy_fn: Callable[[torch.Tensor], torch.Tensor],
+    device: torch.device,
+    label: str = "NN Q8.8",
+) -> Dict[str, float]:
+    """8 角点 COM8 J280 1:20 减速箱 + 16~19 Hz 柔性摆杆模态实机数字孪生评测 (0° 保持 & +45° 斜坡阶跃)。"""
+    corners = [
+        # (gain_scale, b1, tau_c, v_dead, f_res_hz, zeta, noise_lsb)
+        (1.05, 0.044, 0.008, 0.25, 16.0, 0.16, 1.0),
+        (1.15, 0.044, 0.010, 0.28, 18.0, 0.15, 1.1),
+        (1.25, 0.044, 0.010, 0.28, 18.0, 0.15, 1.1),
+        (1.30, 0.048, 0.010, 0.30, 19.0, 0.15, 1.2),
+    ]
+    cfgs = corners + corners
+    B = len(cfgs)
+    targets_goal = torch.tensor([0.0] * 4 + [math.radians(45.0)] * 4, device=device, dtype=torch.float32)
+
+    env_hw = FurutaTorchEnv(
+        batch_size=B,
+        device=str(device),
+        domain_rand=False,
+        quantize_sensors=True,
+        use_hw_fric_comp=True,
+        adc_noise_lsb=0.0,
+        ode_method="heun",
+        use_nn_notch=True,
+    )
+    init_hw = torch.zeros((B, 4), device=device, dtype=torch.float32)
+    init_hw[:, 2] = 0.015
+    obs_hw = env_hw.reset(init_state=init_hw, target_alpha=torch.zeros(B, device=device))
+    env_hw.motor_gain_scale = torch.tensor([c[0] for c in cfgs], device=device, dtype=torch.float32)
+    env_hw.b1 = torch.tensor([c[1] for c in cfgs], device=device, dtype=torch.float32)
+    tc_t = torch.tensor([c[2] for c in cfgs], device=device, dtype=torch.float32)
+    vd_t = torch.tensor([c[3] for c in cfgs], device=device, dtype=torch.float32)
+    env_hw.tau_c_pos = tc_t
+    env_hw.tau_c_neg = tc_t
+    env_hw.v_dead_pos = vd_t
+    env_hw.v_dead_neg = vd_t
+
+    w_res_t = torch.tensor([2.0 * math.pi * c[4] for c in cfgs], device=device, dtype=torch.float32)
+    zeta_t = torch.tensor([c[5] for c in cfgs], device=device, dtype=torch.float32)
+    noise_t = torch.tensor([c[6] for c in cfgs], device=device, dtype=torch.float32)
+
+    gen_hw = torch.Generator(device=device)
+    gen_hw.manual_seed(20261115)
+    adc_step = (2.0 * math.pi) / 1024.0
+    hw_steps = 4500
+    noise_hw = torch.randn((hw_steps, B), device=device, generator=gen_hw) * (noise_t * adc_step).unsqueeze(0)
+    noise_hw[2000, 0] += 6.0 * adc_step  # +6 (10b) LSB 单帧干扰毛刺
+
+    th_s = env_hw.state[:, 2].clone()
+    dth_s = torch.zeros(B, device=device, dtype=torch.float32)
+    tgt_curr = torch.zeros(B, device=device, dtype=torch.float32)
+    slew_rad = 6.0 / 17039.36
+    dt_sub = 0.001 / 4.0
+    base_bias = torch.full((B,), 0.005, device=device, dtype=torch.float32)
+
+    th_hw = torch.empty((hw_steps, B), device=device)
+    al_hw = torch.empty((hw_steps, B), device=device)
+    pwm_hw = torch.empty((hw_steps, B), device=device)
+    with torch.no_grad():
+        for k in range(hw_steps):
+            if k >= 1000:
+                diff = targets_goal - tgt_curr
+                tgt_curr = tgt_curr + torch.clamp(diff, -slew_rad, slew_rad)
+                obs_hw = env_hw.update_target(tgt_curr)
+            th_p = env_hw.state[:, 2]
+            for _ in range(4):
+                dd = (w_res_t * w_res_t) * (th_p - th_s) - 2.0 * zeta_t * w_res_t * dth_s
+                dth_s = dth_s + dd * dt_sub
+                th_s = th_s + dth_s * dt_sub
+            bias_k = (th_s - th_p) + base_bias + noise_hw[k]
+            u_hw = policy_fn(obs_hw["x_q88"])
+            obs_hw, pw_hw = env_hw.step(u_hw, theta_bias_override=bias_k)
+            th_hw[k] = env_hw.state[:, 2] * (180.0 / math.pi)
+            al_hw[k] = (env_hw.state[:, 0] - tgt_curr) * (180.0 / math.pi)
+            pwm_hw[k] = pw_hw
+
+    th_win = th_hw[2200:, :].cpu().numpy()
+    err_win = al_hw[2200:, :].cpu().numpy()
+    pw_win = pwm_hw[2200:, :].cpu().numpy()
+    pwm_post = np.where(
+        np.abs(pw_win) <= 14.0,
+        pw_win,
+        np.where(
+            np.abs(pw_win) > 30.0,
+            pw_win + np.sign(pw_win) * 30.0,
+            np.sign(pw_win) * (14.0 + (np.abs(pw_win) - 14.0) * 2.875),
+        ),
+    )
+
+    freqs = np.fft.rfftfreq(pwm_post.shape[0], d=0.001)
+    ps = np.abs(np.fft.rfft(pwm_post - pwm_post.mean(axis=0), axis=0)) * (2.0 / pwm_post.shape[0])
+    hi_m = (freqs >= 8.0) & (freqs <= 25.0)
+    com8_hi_amp = float(np.max(ps[hi_m]))
+    com8_fell = int(np.sum(np.max(np.abs(th_win), axis=0) > 25.0))
+
+    com8_th_std = float(np.mean(np.std(th_win[:, :4], axis=0)))
+    com8_al_std = float(np.mean(np.std(err_win[:, :4], axis=0)))
+    com8_pwm_std = float(np.mean(np.std(pwm_post[:, :4], axis=0)))
+    com8_quiet0 = float(np.mean(np.abs(pw_win[:, :4]) <= 14.0) * 100.0)
+    com8_quiet45 = float(np.mean(np.abs(pw_win[:, 4:]) <= 14.0) * 100.0)
+    com8_err45 = float(np.mean(np.abs(err_win[:, 4:])))
+    com8_spk_pk = float(np.max(np.abs(th_hw[2000:2600, 0].cpu().numpy())))
+    com8_avg_quiet = 0.5 * com8_quiet0 + 0.5 * com8_quiet45
+    com8_score = (
+        0.80 * com8_th_std
+        + 0.15 * com8_al_std
+        + 0.006 * com8_pwm_std
+        + 0.020 * com8_hi_amp
+        + 0.20 * com8_err45
+        - 0.030 * com8_avg_quiet
+    )
+    print(
+        f"  [{label} COM8柔性孪生] fell={com8_fell}/8, hi8-25Hz={com8_hi_amp:.1f}, TH_std={com8_th_std:.2f}°, "
+        f"PWM_std={com8_pwm_std:.1f}, err45={com8_err45:.2f}°, 自锁0°/45°={com8_quiet0:.1f}%/{com8_quiet45:.1f}%, "
+        f"毛刺={com8_spk_pk:.2f}° | com8_score={com8_score:.3f}",
+        flush=True,
+    )
+    return {
+        "com8_fell": float(com8_fell),
+        "com8_hi_amp": com8_hi_amp,
+        "com8_th_std_deg": com8_th_std,
+        "com8_al_std_deg": com8_al_std,
+        "com8_pwm_std": com8_pwm_std,
+        "com8_err45_deg": com8_err45,
+        "com8_quiet0_pct": com8_quiet0,
+        "com8_quiet45_pct": com8_quiet45,
+        "com8_spk_peak_deg": com8_spk_pk,
+        "com8_score": float(com8_score),
+    }
+
+
+def _compute_selection_score(m_5b: Dict[str, float], m_com8: Dict[str, float]) -> float:
+    b5 = float(m_5b["composite_score"])
+    fell_pen = 50.0 * float(m_com8["com8_fell"]) + 0.05 * max(0.0, float(m_com8["com8_hi_amp"]) - 35.0)
+    return 0.45 * b5 + 10.0 * max(0.0, b5 - 3.00) + 0.85 * float(m_com8["com8_score"]) + fell_pen
+
+
+def _update_best_tracker(model: MLPControllerQ88, device: torch.device, label: str, best_tracker: Dict) -> None:
+    m = evaluate_closed_loop_benchmarks(model, device, label=label)
+    m_c8 = evaluate_com8_twin_benchmark(lambda x: model.forward_bit_exact_gpu(x), device, label=label)
+    sel = _compute_selection_score(m, m_c8)
+    print(f"  >>> [{label}] 综合择优分 (5-Bench + COM8-Twin) = {sel:.3f} (cur best={best_tracker['score']:.3f}) <<<", flush=True)
+    if sel < best_tracker["score"]:
+        best_tracker["score"] = sel
+        best_tracker["state"] = copy.deepcopy(model.state_dict())
+        best_tracker["metrics"] = {**m, **m_c8, "selection_score": float(sel)}
+        best_tracker["tag"] = label
+
+
 def evaluate_closed_loop_benchmarks(
     model: MLPControllerQ88,
     device: torch.device,
@@ -1173,15 +1441,15 @@ def main(argv: Optional[List[str]] = None) -> None:
     parser.add_argument("--skip-hex", action="store_true", help="Do not write .hex or nn_test_vectors.txt")
     parser.add_argument("--ckpt-out", type=str, default=None, help="Optional checkpoint output path")
     parser.add_argument("--eval-only", type=str, default=None, help="Load checkpoint and run evaluation only")
-    parser.add_argument("--stage1-epochs", type=int, default=1500)
-    parser.add_argument("--stage2-iters", type=int, default=60)
+    parser.add_argument("--stage1-epochs", type=int, default=2800)
+    parser.add_argument("--stage2-iters", type=int, default=45)
     parser.add_argument("--stage2-eval", type=int, default=15)
     parser.add_argument("--stage2-batch", type=int, default=512)
-    parser.add_argument("--stage2-lr", type=float, default=2.8e-4)
+    parser.add_argument("--stage2-lr", type=float, default=4.0e-5)
     parser.add_argument("--stage3-iters", type=int, default=30)
     parser.add_argument("--stage3-eval", type=int, default=10)
     parser.add_argument("--stage3-batch", type=int, default=512)
-    parser.add_argument("--stage3-lr", type=float, default=8.5e-5)
+    parser.add_argument("--stage3-lr", type=float, default=2.5e-5)
     args = parser.parse_args(argv)
 
     start_t = time.time()
@@ -1192,6 +1460,7 @@ def main(argv: Optional[List[str]] = None) -> None:
 
     # Step 0: 先行验证专家策略在闭环与最坏硬件摄动下的基准得分
     evaluate_policy_benchmarks(nonlinear_expert_policy_q88, device, label="Step 0 Expert Baseline")
+    evaluate_com8_twin_benchmark(nonlinear_expert_policy_q88, device, label="Step 0 Expert")
 
     model = MLPControllerQ88().to(device)
     if args.eval_only:
@@ -1199,19 +1468,22 @@ def main(argv: Optional[List[str]] = None) -> None:
         sd = obj["model_state_dict"] if isinstance(obj, dict) and "model_state_dict" in obj else obj
         model.load_state_dict(sd)
         evaluate_closed_loop_benchmarks(model, device, label=f"Eval ({os.path.basename(args.eval_only)})")
+        evaluate_com8_twin_benchmark(lambda x: model.forward_bit_exact_gpu(x), device, label="Eval")
         return
 
     # Stage 1: 辅助未来预测世界模型 + 分区加权闭环行为克隆
     train_stage1_bc(model, device, epochs=args.stage1_epochs)
     m_s1 = evaluate_closed_loop_benchmarks(model, device, label="Stage1")
+    m_c8_s1 = evaluate_com8_twin_benchmark(lambda x: model.forward_bit_exact_gpu(x), device, label="Stage1")
+    s1_sel = _compute_selection_score(m_s1, m_c8_s1)
     best_tracker = {
-        "score": m_s1["composite_score"],
+        "score": s1_sel,
         "state": copy.deepcopy(model.state_dict()),
-        "metrics": m_s1,
+        "metrics": {**m_s1, **m_c8_s1, "selection_score": float(s1_sel)},
         "tag": "Stage1",
     }
 
-    # Stage 2: NMP一致 CoP 平坦坐标 + 有界 Sigmoid 自锁分段 BPTT
+    # Stage 2: NMP一致 CoP 平坦坐标 + 减速箱摩擦课程分段 BPTT
     train_stage2_bptt(
         model,
         device,
@@ -1223,7 +1495,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     )
     model.load_state_dict(copy.deepcopy(best_tracker["state"]))
 
-    # Stage 3: 从 Stage 2 最优权重出发进行 ±0.35° 残余零漂与非对称摩擦鲁棒微调
+    # Stage 3: 从 Stage 2 最优权重出发进行实机宽范围摩擦/偏置鲁棒微调
     train_stage3_robustness(
         model,
         device,
@@ -1237,6 +1509,8 @@ def main(argv: Optional[List[str]] = None) -> None:
 
     print(f"\n>>> 最优闭环择优胜出模型: [{best_tracker['tag']}] (综合评分={best_tracker['score']:.3f}) <<<")
     metrics = evaluate_closed_loop_benchmarks(model, device, label=f"FINAL BEST ({best_tracker['tag']})")
+    metrics_c8 = evaluate_com8_twin_benchmark(lambda x: model.forward_bit_exact_gpu(x), device, label=f"FINAL BEST ({best_tracker['tag']})")
+    metrics = {**metrics, **metrics_c8}
 
     if not args.skip_hex:
         repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

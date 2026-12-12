@@ -245,11 +245,11 @@ module j280_hw_top_tb;
                      u_dut.nn_pwm_duty, u_dut.active_motor_pwm_reg);
         end
 
-        // 验证补偿死区边界属性: 若 |final_pwm_duty| <= 14 则 pwm_comp_clamped == final_pwm_duty
+        // 验证静摩擦自锁死区 mute_only 属性: 若 |final_pwm_duty| <= 14 则 pwm_mute_only == 0
         if (((u_dut.final_pwm_duty >= -16'sd14) && (u_dut.final_pwm_duty <= 16'sd14)) &&
-            (u_dut.pwm_comp_clamped !== u_dut.final_pwm_duty)) begin
-            $display("  [FAIL] T3c: 静音死区补偿破坏 [-14, +14] 直通! final=%0d, comp=%0d",
-                     u_dut.final_pwm_duty, u_dut.pwm_comp_clamped);
+            (u_dut.pwm_mute_only !== 16'sd0)) begin
+            $display("  [FAIL] T3c: 静音死区策略破坏 [-14, +14] 归零! final=%0d, mute=%0d",
+                     u_dut.final_pwm_duty, u_dut.pwm_mute_only);
             err_cnt = err_cnt + 1;
         end
 
@@ -371,14 +371,123 @@ module j280_hw_top_tb;
         end
 
         // ---------------------------------------------------------------------
-        // T8: 'V' 状态遥测触发与 ±4 圈转臂软限位 PROTECT 验证
+        // T8: 单拍 ADC 接触毛刺抑制 (1ms +176 LSB 跳变绝不误触发 6.0° 看门狗)
         // ---------------------------------------------------------------------
-        $display("[T8] 验证 'V' 遥测输出及转臂软限位 PROTECT...");
+        $display("[T8] 验证零滞后单拍 ADC 毛刺抑制 (2048 -> 2224 -> 2048)...");
+        @(posedge u_dut.sample_done); #100;
+        sim_adc_data = 12'd2224; // +176 LSB ≈ +15.5° (模拟 hw_test5 1ms 滑片毛刺)
+        @(posedge u_dut.sample_done); #100;
+        sim_adc_data = 12'd2048; // 次拍恢复正常基线
+        @(posedge u_dut.sample_done); #100;
+        wait_ticks(2);
+        if (u_dut.nn_ctrl_enable !== 1'b1 || u_dut.nn_entry_armed !== 1'b1 ||
+            u_dut.nn_safety_trip_stat !== 1'b0) begin
+            $display("  [FAIL] T8: 单拍 ADC 毛刺误触发看门狗! nn_en=%b, armed=%b, trip=%b, raw=%0d",
+                     u_dut.nn_ctrl_enable, u_dut.nn_entry_armed, u_dut.nn_safety_trip_stat, u_dut.raw_adc_data);
+            err_cnt = err_cnt + 1;
+        end else begin
+            $display("  [PASS] T8: 1ms ADC 接触毛刺零误脱扣 (nn_en=1, armed=1, trip=0)");
+        end
+
+        // ---------------------------------------------------------------------
+        // T9: SWINGUP -> BALANCE 大倾角 (+9.5°) 入衡迟滞 (LQR 过渡 -> <=4.0° 持续 16ms 武装 NN)
+        // ---------------------------------------------------------------------
+        $display("[T9] 验证起摆切入 BALANCE (+9.5°) 迟滞武装 (不锁死, 稳态自动交棒 NN)...");
+        send_uart_byte(8'h45); // 'E' 停机复位至 HANGING
+        sim_adc_data = 12'd0;  // 下垂位
+        wait_ticks(20);
+        send_uart_byte(8'h31); // '1' 启动起摆
+        wait_ticks(5);
+        // 平滑摆入 12° 捕获窗口但故意停留在 +9.5° (+108 LSB > 6.0° 看门狗阈值)
+        for (step_i = 0; step_i < 25; step_i = step_i + 1) begin
+            sim_adc_data = 12'd2156; // +108 LSB ≈ +9.49° (<12° FSM捕获窗, >6°看门狗)
+            wait_ticks(1);
+        end
+        if (u_dut.fsm_state !== 2'd2 || u_dut.nn_entry_armed !== 1'b0 ||
+            u_dut.nn_safety_trip_stat !== 1'b0 || u_dut.nn_ctrl_enable !== 1'b1) begin
+            $display("  [FAIL] T9a: +9.5° 入衡过渡状态异常! fsm=%0d, armed=%b, trip=%b, nn_en=%b, dth=%0d",
+                     u_dut.fsm_state, u_dut.nn_entry_armed, u_dut.nn_safety_trip_stat,
+                     u_dut.nn_ctrl_enable, u_dut.dtheta_q16);
+            err_cnt = err_cnt + 1;
+        end
+        // LQR 拉入 <=4.0° (+2.8° = 2080): 前 20 拍因刚经历阶跃突变 (|nn_dtheta|>1.60 rad/s),
+        // 速度保护锁应阻止过早武装 NN; 待角速度平滑衰减并保持 <=4.0° 满 16ms 后再无扰武装 NN
+        sim_adc_data = 12'd2080;
+        wait_ticks(20);
+        if (u_dut.nn_entry_armed !== 1'b0) begin
+            $display("  [FAIL] T9b: 高角速度阶段提前武装 NN! (armed=%b, cnt=%0d, nn_dth=%0d)",
+                     u_dut.nn_entry_armed, u_dut.nn_bal_settle_cnt, u_dut.nn_dtheta_q16);
+            err_cnt = err_cnt + 1;
+        end
+        wait_ticks(35);
+        if (u_dut.nn_entry_armed !== 1'b1 || u_dut.nn_balance_active !== 1'b1 ||
+            u_dut.nn_safety_trip_stat !== 1'b0) begin
+            $display("  [FAIL] T9c: 稳态低速 <=4.0° 持续 16ms 后未能自动激活 NN! armed=%b, active=%b, trip=%b, cnt=%0d, nn_dth=%0d",
+                     u_dut.nn_entry_armed, u_dut.nn_balance_active, u_dut.nn_safety_trip_stat,
+                     u_dut.nn_bal_settle_cnt, u_dut.nn_dtheta_q16);
+            err_cnt = err_cnt + 1;
+        end else begin
+            $display("  [PASS] T9: +9.5° 入衡与高角速度保持抑制生效, 稳态平滑武装 NN");
+        end
+        sim_adc_data = 12'd2048;
+        wait_ticks(45);
+
+        // ---------------------------------------------------------------------
+        // T11: Phase 2 0-Lag 对齐 + 16.55 Hz 陷波抑制 + >6.5° 确认式看门狗 验证
+        // ---------------------------------------------------------------------
+        $display("[T11] 验证 Phase 2 0-Lag 对齐、16.55Hz 陷波器衰减及大臂角入衡锁...");
+        begin : t11_blk
+            integer k_sine, adc_s, peak_raw_th, peak_notch_th, cur_raw, cur_notch;
+            reg signed [15:0] x3_before, x3_same_tick;
+
+            // T11a: 0-Lag 验证 — 施加单步编码器速度后同一 sample_done 拍内 u_nn_preproc 即采获新 dalpha
+            x3_before = u_dut.nn_x3_q88;
+            step_encoder_cw(24);
+            @(posedge u_dut.nn_preproc_done); #10;
+            x3_same_tick = u_dut.nn_x3_q88;
+            if (x3_same_tick === x3_before) begin
+                $display("  [FAIL] T11a: u_nn_preproc 未在同拍采获最新 dalpha (x3=%0d)!", x3_same_tick);
+                err_cnt = err_cnt + 1;
+            end
+            send_uart_byte(8'h5A); // 'Z' 归零编码器并恢复平衡初态
+            wait_ticks(20);
+
+            // T11b: 16.55 Hz ±2.6° 柔性共振正弦刺激 (±30 LSB 12-bit, 单步 <40 不触毛刺滤除)
+            // 等待 biquad Q=1.81 (tau=35 ticks) 进入正弦稳态后统计 k_sine >= 160 的陷波抑制比
+            peak_raw_th   = 0;
+            peak_notch_th = 0;
+            for (k_sine = 0; k_sine < 230; k_sine = k_sine + 1) begin
+                adc_s = 2048 + $rtoi(30.0 * $sin(2.0 * 3.1415926535 * 16.55 * k_sine / 1000.0));
+                sim_adc_data = adc_s[11:0];
+                @(posedge u_dut.sample_done_d[2]); #10;
+                if (k_sine >= 160) begin
+                    cur_raw   = (u_dut.theta_err_q16 < 0) ? -u_dut.theta_err_q16 : u_dut.theta_err_q16;
+                    cur_notch = (u_dut.nn_notch_out_q16 < 0) ? -u_dut.nn_notch_out_q16 : u_dut.nn_notch_out_q16;
+                    if (cur_raw   > peak_raw_th)   peak_raw_th   = cur_raw;
+                    if (cur_notch > peak_notch_th) peak_notch_th = cur_notch;
+                end
+            end
+            sim_adc_data = 12'd2048;
+            wait_ticks(20);
+            if ((peak_raw_th < 2000) || (peak_notch_th * 12 > peak_raw_th) || (u_dut.nn_safety_trip_stat !== 1'b0)) begin
+                $display("  [FAIL] T11b: 16.55Hz 陷波衰减不足! raw=%0d, notch=%0d, trip=%b",
+                         peak_raw_th, peak_notch_th, u_dut.nn_safety_trip_stat);
+                err_cnt = err_cnt + 1;
+            end else begin
+                $display("  [PASS] T11: 0-Lag x3(%0d->%0d), 16.55Hz 陷波 %0d->%0d (>20dB)",
+                         x3_before, x3_same_tick, peak_raw_th, peak_notch_th);
+            end
+        end
+
+        // ---------------------------------------------------------------------
+        // T10: 'V' 状态遥测触发与 ±4 圈转臂软限位 PROTECT 验证
+        // ---------------------------------------------------------------------
+        $display("[T10] 验证 'V' 遥测输出及转臂软限位 PROTECT...");
         tx_edges = 0;
         send_uart_byte(8'h56); // 'V'
         wait_ticks(5);
         if (tx_edges == 0) begin
-            $display("  [FAIL] T8a: 发送 'V' 后 uart_tx 未产生输出翻转!");
+            $display("  [FAIL] T10a: 发送 'V' 后 uart_tx 未产生输出翻转!");
             err_cnt = err_cnt + 1;
         end
 
@@ -386,11 +495,11 @@ module j280_hw_top_tb;
         wait_ticks(4);
         if (u_dut.soft_limit_err !== 1'b1 || u_dut.fsm_state !== 2'd3 ||
             motor_pwm !== 1'b0 || (^led === 1'bx)) begin
-            $display("  [FAIL] T8b: 软限位未触发 PROTECT! lim=%b, fsm=%0d, pwm=%b, led=%b",
+            $display("  [FAIL] T10b: 软限位未触发 PROTECT! lim=%b, fsm=%0d, pwm=%b, led=%b",
                      u_dut.soft_limit_err, u_dut.fsm_state, motor_pwm, led);
             err_cnt = err_cnt + 1;
         end else begin
-            $display("  [PASS] T8: 'V' 遥测与软限位 PROTECT 保护验收通过 (tx_edges=%0d)", tx_edges);
+            $display("  [PASS] T10: 'V' 遥测与软限位 PROTECT 保护验收通过 (tx_edges=%0d)", tx_edges);
         end
 
         $display("=================================================================");

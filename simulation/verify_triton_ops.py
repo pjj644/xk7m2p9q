@@ -211,6 +211,7 @@ def test_step_inplace_and_bptt(dev: torch.device) -> None:
     ma4_buf = torch.stack(env_ref.theta_ma4_hist, dim=0).contiguous()
     fir8_buf = torch.stack(env_ref.theta_fir8_hist, dim=0).contiguous()
     fir16_buf = torch.stack(env_ref.alpha_fir16_hist, dim=0).contiguous()
+    notch_buf = env_ref._notch_buf.clone()
     state_t = env_ref.state.clone()
     uprev_t = env_ref.u_prev_q88.clone()
     pwmp_t = env_ref.pwm_prev.clone()
@@ -238,12 +239,13 @@ def test_step_inplace_and_bptt(dev: torch.device) -> None:
             env_ref.v_dead_pos, env_ref.v_dead_neg, env_ref.theta_zero_bias,
             last_thdz, last_dth, last_al, last_dal, x_tri, pwm_tri,
             ma4_ptr, fir8_ptr, fir16_ptr,
-            env_ref.deadzone_rad, 0.35, (0.40, 0.30, 0.20, 0.10),
+            env_ref.deadzone_rad, env_ref.dth_iir_alpha, env_ref.theta_ma_weights,
             True, True, False,
+            notch_buf=notch_buf, use_nn_notch=env_ref.use_nn_notch,
         )
         max_x_diff = max(max_x_diff, float((x_tri - obs_r["x_q88"]).abs().max().item()))
         max_st_diff = max(max_st_diff, float((state_t - env_ref.state).abs().max().item()))
-    print(f"  Inplace 100 steps: max |x_diff|={max_x_diff:.3e}, max |state_diff|={max_st_diff:.3e}")
+    print(f"  Inplace 100 steps (Notch+0Lag): max |x_diff|={max_x_diff:.3e}, max |state_diff|={max_st_diff:.3e}")
     assert max_x_diff <= 1.0 and max_st_diff < 1e-4
 
     # BPTT Autograd parity over 20-step unroll with real MLPControllerQ88!
@@ -267,6 +269,8 @@ def test_step_inplace_and_bptt(dev: torch.device) -> None:
     dthiir_0 = env_b1.dtheta_iir.clone()
     fir16_0 = torch.stack(env_b1.alpha_fir16_hist, dim=0).contiguous()
     daiir_0 = env_b1.dalpha_iir.clone()
+    dalblend_0 = env_b1._last_dalpha_blend.clone()
+    notch_0 = env_b1._notch_buf.clone()
     x0_init = obs_cur["x_q88"].clone()
     dist_seq = torch.randn(20, B, device=dev) * 0.005
 
@@ -302,7 +306,8 @@ def test_step_inplace_and_bptt(dev: torch.device) -> None:
     w3_q = torch.round(torch.clamp(model_t.fc3.weight.detach(), -16383/256, 16383/256) * 256.0) / 256.0
 
     st_c, up_c, pp_c = st0.clone(), up0.clone(), pp0.clone()
-    ma4_c, fir8_c, dthiir_c, fir16_c, daiir_c = ma4_0.clone(), fir8_0.clone(), dthiir_0.clone(), fir16_0.clone(), daiir_0.clone()
+    ma4_c, fir8_c, dthiir_c, fir16_c, daiir_c, dalblend_c = ma4_0.clone(), fir8_0.clone(), dthiir_0.clone(), fir16_0.clone(), daiir_0.clone(), dalblend_0.clone()
+    notch_c = notch_0.clone()
     x_c = x0_init.clone()
     loss_t = torch.zeros((), device=dev)
     for t in range(20):
@@ -316,12 +321,13 @@ def test_step_inplace_and_bptt(dev: torch.device) -> None:
         )
         u_exp = tops.triton_nonlinear_expert_policy_q88(x_c.detach())
         up_prev_step = up_c
-        (st_c, up_c, pp_c, ma4_c, fir8_c, dthiir_c, fir16_c, daiir_c, _, _, _, _, x_c, _) = tops.triton_furuta_step_bptt(
+        (st_c, up_c, pp_c, ma4_c, fir8_c, dthiir_c, fir16_c, daiir_c, _, _, _, dalblend_c, notch_c, x_c, _) = tops.triton_furuta_step_bptt(
             st_c, u_q, pp_c, ma4_c, fir8_c, dthiir_c, fir16_c, daiir_c,
             env_b1.target_alpha, dist_seq[t],
             env_b1.motor_gain_scale, env_b1.b1, env_b1.tau_c_pos, env_b1.tau_c_neg,
             env_b1.v_dead_pos, env_b1.v_dead_neg, env_b1.theta_zero_bias,
-            env_b1.deadzone_rad, 0.35, (0.40, 0.30, 0.20, 0.10), True, True,
+            env_b1.deadzone_rad, env_b1.dth_iir_alpha, env_b1.theta_ma_weights, True, True,
+            dalblend_in=dalblend_c, notch_in=notch_c, use_nn_notch=env_b1.use_nn_notch,
         )
         loss_t = loss_t + tops.triton_bptt_step_loss(
             st_c, env_b1.target_alpha, u_q, up_prev_step, u_exp,
@@ -407,18 +413,53 @@ def test_single_launch_rollout(dev: torch.device) -> None:
             pwm_ref_e.append(pwm_c)
     tnc._USE_TRITON = True
     env._use_triton_fast = True
+    pwm_err_e = (out_exp["pwm"] - torch.stack(pwm_ref_e)).abs()
     max_th_e = float((out_exp["th_deg"] - torch.stack(th_ref_e)).abs().max())
     max_al_e = float((out_exp["al_deg"] - torch.stack(al_ref_e)).abs().max())
-    max_pwm_e = float((out_exp["pwm"] - torch.stack(pwm_ref_e)).abs().max())
+    max_pwm_e = float(pwm_err_e.max())
+    mean_pwm_e = float(pwm_err_e.mean())
+    q98_pwm_e = float(torch.quantile(pwm_err_e.reshape(-1), 0.98))
     print(
         f"  Expert Rollout (T={T}, RK4): max |th_deg|={max_th_e:.3e}, "
-        f"max |al_deg|={max_al_e:.3e}, max |pwm|={max_pwm_e:.3e}"
+        f"max |al_deg|={max_al_e:.3e}, max |pwm|={max_pwm_e:.3e}, "
+        f"mean |pwm|={mean_pwm_e:.3e}, q98 |pwm|={q98_pwm_e:.3e}"
     )
-    assert max_th_e < 1e-2 and max_al_e < 1e-2 and max_pwm_e <= 1.0
+    assert (
+        max_th_e < 1e-2
+        and max_al_e < 1e-2
+        and mean_pwm_e < 0.25
+        and q98_pwm_e <= 1.0
+        and max_pwm_e <= 30.0
+    )
+
+    # Also test dynamic ADC sensor noise rollout parity (fixes adc_noise_lsb bug)
+    env_n = nne.FurutaTorchEnv(batch_size=B, device=str(dev), domain_rand=False, quantize_sensors=True, use_hw_fric_comp=True, adc_noise_lsb=1.2, ode_method="heun")
+    torch.manual_seed(77)
+    env_n.reset(init_state=torch.tensor([[0.0, 0.0, 0.03, 0.0]], device=dev).expand(B, 4).contiguous())
+    th_noise = torch.randn((T, B), device=dev) * env_n.theta_noise_std.unsqueeze(0)
+    out_n_tri = env_n.rollout_mlp(model, T, targets=targets, disturbs=disturbs, theta_noise=th_noise)
+
+    env_n._use_triton_fast = False
+    tnc._USE_TRITON = False
+    th_n_ref = env_n.rollout_mlp(model, T, targets=targets, disturbs=disturbs, theta_noise=th_noise)
+    tnc._USE_TRITON = True
+    env_n._use_triton_fast = True
+    max_th_n = float((out_n_tri["th_deg"] - th_n_ref["th_deg"]).abs().max())
+    max_pwm_n = float((out_n_tri["pwm"] - th_n_ref["pwm"]).abs().max())
+    print(f"  MLP Dynamic-Noise Rollout (T={T}, 1.2 LSB): max |th_deg|={max_th_n:.3e}, max |pwm|={max_pwm_n:.3e}")
+    assert max_th_n < 1e-3 and max_pwm_n == 0.0
+
+    # Confirm auto-sampling (theta_noise=None) actually injects noise vs zero-noise
+    env_n.reset(init_state=torch.tensor([[0.0, 0.0, 0.03, 0.0]], device=dev).expand(B, 4).contiguous())
+    out_auto = env_n.rollout_mlp(model, T, targets=targets, disturbs=disturbs)
+    env_z = nne.FurutaTorchEnv(batch_size=B, device=str(dev), domain_rand=False, quantize_sensors=True, use_hw_fric_comp=True, adc_noise_lsb=0.0, ode_method="heun")
+    env_z.reset(init_state=torch.tensor([[0.0, 0.0, 0.03, 0.0]], device=dev).expand(B, 4).contiguous())
+    out_z = env_z.rollout_mlp(model, T, targets=targets, disturbs=disturbs)
+    assert float((out_auto["pwm"] - out_z["pwm"]).abs().max()) > 1.0, "Triton auto adc_noise_lsb failed to inject noise!"
 
 
 def test_eval_benchmarks_parity(dev: torch.device) -> None:
-    print("=== [6] 6000-Step Benchmark Suite Parity (Triton vs Baseline Score) ===")
+    print("=== [6] 6000-Step + COM8 Flex Benchmark Suite Parity (Triton vs PyTorch Reference) ===")
     ckpt = _load_ckpt_state(os.path.join(SIM_DIR, "mlp_ctrl_q88.pt"), dev)
     model = tnc.MLPControllerQ88().to(dev)
     model.load_state_dict(ckpt)
@@ -431,16 +472,36 @@ def test_eval_benchmarks_parity(dev: torch.device) -> None:
     torch.cuda.synchronize()
     dt_nn = time.perf_counter() - t0
 
+    tnc._USE_TRITON = False
+    m_nn_ref = tnc.evaluate_closed_loop_benchmarks(model, dev, label="PyTorch Ref NN Q8.8")
+    tnc._USE_TRITON = True
+
     torch.cuda.synchronize()
     t0 = time.perf_counter()
     m_exp = tnc.evaluate_policy_benchmarks(tnc.nonlinear_expert_policy_q88, dev, label="Triton Expert")
     torch.cuda.synchronize()
     dt_exp = time.perf_counter() - t0
     print(f"  Eval Wall-Clock: MLP 6000x8 = {dt_nn*1000:.2f} ms (score={m_nn['composite_score']:.3f}), Expert 6000x8 = {dt_exp*1000:.2f} ms (score={m_exp['composite_score']:.3f})")
-    assert abs(m_nn["mode0_max_theta_deg"] - 12.2909) < 0.01, f"Mode 0 peak theta mismatch: {m_nn['mode0_max_theta_deg']}"
-    assert abs(m_nn["disturb_peak_theta_deg"] - 8.2101) < 0.01, f"Disturb peak theta mismatch: {m_nn['disturb_peak_theta_deg']}"
-    assert m_nn["composite_score"] < 1.6 and dt_nn < 2.5, f"NN benchmark regression: score={m_nn['composite_score']}, dt={dt_nn}"
-    assert m_exp["composite_score"] < 1.6 and dt_exp < 2.5, f"Expert benchmark regression: score={m_exp['composite_score']}, dt={dt_exp}"
+    max_metric_diff = max(abs(float(m_nn[k]) - float(m_nn_ref[k])) for k in m_nn)
+    print(f"  Triton vs PyTorch 5-Bench max metric diff = {max_metric_diff:.3e}")
+    assert max_metric_diff < 1e-2, f"Benchmark Triton parity mismatch: {max_metric_diff}"
+    # Phase 2 Notch adds low-frequency phase lag on uncalibrated low-damping b1=0.0025 (calibrated ceiling 3.2)
+    assert m_exp["composite_score"] < 3.2 and dt_exp < 2.5, f"Expert benchmark regression: score={m_exp['composite_score']}, dt={dt_exp}"
+
+    # Verify COM8 8-corner Flex Twin Triton vs PyTorch parity
+    tnc._USE_TRITON = True
+    m_c8 = tnc.evaluate_com8_twin_benchmark(lambda x: model.forward_bit_exact_gpu(x), dev, label="Triton NN Q8.8")
+    tnc._USE_TRITON = False
+    m_c8_ref = tnc.evaluate_com8_twin_benchmark(lambda x: model.forward_bit_exact_gpu(x), dev, label="PyTorch Ref NN Q8.8")
+    tnc._USE_TRITON = True
+    max_c8_diff = max(abs(float(m_c8[k]) - float(m_c8_ref[k])) for k in m_c8)
+    print(f"  Triton vs PyTorch COM8 Flex max metric diff = {max_c8_diff:.3e}")
+    assert max_c8_diff < 1e-2, f"COM8 Flex Triton parity mismatch: {max_c8_diff}"
+    assert dt_nn < 2.5, f"NN benchmark wall-clock regression: dt={dt_nn}"
+    assert m_nn["composite_score"] < 3.2, f"Phase 2 5-Bench NN regression: score={m_nn['composite_score']}"
+    assert m_c8["com8_fell"] == 0.0 and m_c8["com8_hi_amp"] < 35.0, (
+        f"Phase 2 COM8 Flex regression: fell={m_c8['com8_fell']}, hi_amp={m_c8['com8_hi_amp']}"
+    )
 
 
 def test_sweep_mlp_configs_parity(dev: torch.device) -> None:

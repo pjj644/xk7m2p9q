@@ -459,6 +459,11 @@ def run_online_tuner(
 
     try:
         iteration = 0
+        tune_sign = 1.0
+        flipped_once = False
+        tune_paused = False
+        prev_quiet_pct = None
+        prev_std_theta = None
         while True:
             iteration += 1
             for _ in range(10):
@@ -497,22 +502,49 @@ def run_online_tuner(
                 mean_pwm = stats['mean_pwm']
                 quiet_pct = stats['quiet_pct']
 
-                if quiet_pct >= 85.0 and abs(stats['drift_rate']) < 0.3:
+                if quiet_pct >= 70.0 and abs(stats['drift_rate']) < 1.2:
                     last_good_b1 = b1_vec.copy()
+                    prev_quiet_pct = quiet_pct
+                    prev_std_theta = stats['std_theta']
+                    tune_paused = False
                     print("  ==> [STATUS: LOCKED] Static friction self-locking achieved! Arm is stationary at setpoint.")
-                elif abs(mean_pwm) > 4.0 and abs(stats['std_theta']) < 2.0:
+                elif not tune_paused and abs(mean_pwm) > 5.0 and abs(stats['std_theta']) < 2.0:
+                    # Guard against positive-feedback zero-shift divergence: revert if lock quality degrades
+                    if prev_quiet_pct is not None and (quiet_pct < prev_quiet_pct - 10.0 or stats['std_theta'] > prev_std_theta + 0.5):
+                        print("  [REVERT] Last bias shift degraded lock quality; restoring last_good_b1...")
+                        b1_vec = last_good_b1.copy()
+                        current_weights['fc1_b'] = b1_vec.tolist()
+                        bridge.upload_layer(inactive_bank, LAYER_FC1_B, current_weights['fc1_b'])
+                        bridge.switch_bank(inactive_bank)
+                        if not flipped_once:
+                            tune_sign *= -1.0
+                            flipped_once = True
+                            prev_quiet_pct = None
+                            prev_std_theta = None
+                        else:
+                            # Stop shifting after one direction reversal to avoid hunting oscillation
+                            tune_paused = True
+                        time.sleep(0.8)
+                        continue
+
                     last_good_b1 = b1_vec.copy()
-                    # Near origin, Stage3 NN sensitivity is ~3.0 PWM per 1 LSB of x0 (1 LSB_x0 = 0.028°).
-                    # Use conservative 0.25/3.0 gain clamped to ±5.0 LSB_x0 per 2s step to avoid overshoot.
-                    delta_x0 = float(np.clip(mean_pwm * (0.25 / 3.0), -5.0, 5.0))
+                    prev_quiet_pct = quiet_pct
+                    prev_std_theta = stats['std_theta']
+
+                    # Combine mean PWM and arm drift rate with conservative step clamp (±2.5 LSB_x0 ≈ ±0.07°)
+                    eff_drive = 0.7 * mean_pwm + 0.3 * float(np.clip(stats['drift_rate'] * 0.5, -20.0, 20.0))
+                    delta_x0 = float(np.clip(tune_sign * eff_drive * (0.18 / 3.0), -2.5, 2.5))
                     delta_b1 = np.round(-(w1_mat[:, 0].astype(np.float64) * delta_x0) / 256.0).astype(np.int32)
                     if np.any(delta_b1 != 0):
                         b1_vec = np.clip(b1_vec + delta_b1, -16384, 16383)
                         current_weights['fc1_b'] = b1_vec.tolist()
-                        print(f"  --> [TUNE] Shifting Layer 1 bias for delta_x0={delta_x0:+.2f} (mean_pwm={mean_pwm:+.1f})...")
+                        print(
+                            f"  --> [TUNE] Shifting Layer 1 bias for delta_x0={delta_x0:+.2f} "
+                            f"(sign={tune_sign:+.0f}, mean_pwm={mean_pwm:+.1f}, drift={stats['drift_rate']:+.1f}°/s)..."
+                        )
                         bridge.upload_layer(inactive_bank, LAYER_FC1_B, current_weights['fc1_b'])
                         bridge.switch_bank(inactive_bank)
-                        time.sleep(0.5)
+                        time.sleep(0.8)
 
     except KeyboardInterrupt:
         print("\nStopping online tuner...")

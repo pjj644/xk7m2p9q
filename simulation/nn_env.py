@@ -5,9 +5,9 @@ J280 旋转倒立摆 (Furuta Pendulum) 神经网络高保真 PyTorch 训练与�
 对齐硬件特性 (j280_hw_top.v / angle_sensor_reader.v / encoder_quad_reader.v):
 1. 物理动力学: 完整非线性 Euler-Lagrange 方程 + 4 阶 Runge-Kutta (dt_phys=0.2ms, Ts=1ms)。
 2. 硬件量化与滤波链路:
-   - 摆杆: 3PA1030 10-bit ADC 量化 (12位域步长 4 码 = 0.3516°) + 4点滑动均值 + ±0.45° 软死区
-   - 摆杆角速度: 8-Tap 窗口差分 FIR (8ms) + 一阶 IIR (alpha=0.25) + ±0.45 rad/s 50% 软衰减
-   - 转臂: 1040 CPR 正交编码器量化 + 16-Tap 滑动窗口差分 + 一阶 IIR (alpha=0.125)
+   - 摆杆: 3PA1030 10-bit ADC 量化 (12位域步长 4 码 = 0.3516°) + Phase 2 0-DSP Q24 CSD 陷波器 (16.55 Hz, Q=1.81) + 4点滑动均值 + ±0.45° 软死区
+   - 摆杆角速度: 8-Tap 窗口差分 FIR (8ms) + 一阶 IIR (FILTER_ALPHA_Q16=7872 ≈ 0.1201) + ±0.45 rad/s 50% 软衰减
+   - 转臂: 1040 CPR 正交编码器量化 + 8-Tap 滑窗差分 (8ms) + 一阶 IIR (alpha=0.05) + 0-Lag ±13.46 rad/s 限幅 + 二阶 0.25 IIR 混合 (对齐 encoder_quad_reader.v + j280_hw_top.v)
    - 控制环路延迟: 1 拍 (1ms) 严格 z^-1 采样-计算-驱动延迟
 3. 零 DSP 定点预处理对齐 (nn_state_preproc.v):
    - 严格复现 Q12.16 -> Q8.8 算术右移与饱和截断，保证 Python 与 FPGA RTL 100% 逐比特一致。
@@ -30,6 +30,10 @@ except Exception:
     except Exception:
         _triton_ops = None
         _HAS_TRITON = False
+
+# Phase 2 0-DSP Q24 CSD biquad notch (16.55 Hz @ 1kHz, Q=1.81) 对齐 j280_hw_top.v
+_NN_NOTCH_B0 = 1.0 - 2.0 ** -5 + 2.0 ** -8 - 2.0 ** -11
+_NN_NOTCH_NA1 = 2.0 - 2.0 ** -4 - 2.0 ** -8 + 2.0 ** -12
 
 
 @dataclass
@@ -139,17 +143,30 @@ def u_q88_to_pwm(u_q88: torch.Tensor) -> torch.Tensor:
     return sat_signed(pwm, -1000, 1000)
 
 
-def apply_hw_friction_comp(pwm_duty: torch.Tensor, enable_comp: bool = True) -> torch.Tensor:
+def apply_hw_friction_comp(
+    pwm_duty: torch.Tensor,
+    enable_comp: bool = True,
+    mode: str = "legacy_steep",
+) -> torch.Tensor:
     """
-    复现 j280_hw_top.v 13b 节的动态平滑摩擦前馈补偿 (pwm_comp_clamped):
-    - |u| <= 14: 直接输出 (软沉底静摩擦锁死窗口)
-    - 14 < |u| <= 30: 平滑过渡至 ±60 PWM
-    - |u| > 30: 叠加 ±30 PWM 破摩偏置
+    Reproduce motor friction feedforward/mute mapping for FurutaTorchEnv:
+    - mode="legacy_steep": Phase 2 j280_hw_top.v 13b (|u|<=14 -> u, 14..30 -> 14..60, >30 -> u+30)
+    - mode="mute_only": Keep |u|<=14 hardware silent deadband untouched, pass |u|>14 linearly (no 2.875x cliff)
+    - mode="smooth_deadband": Gentle deadband transition above 14 (1.5x slope up to 34, +10 above 34)
     """
-    if not enable_comp:
+    if not enable_comp or mode == "mute_only":
         return pwm_duty
     abs_u = torch.abs(pwm_duty)
     sign_u = torch.sign(pwm_duty)
+    if mode == "smooth_deadband":
+        du = torch.clamp(abs_u - 14.0, min=0.0, max=20.0)
+        trans_mag = 14.0 + du * 1.5
+        comp_mag = torch.where(
+            abs_u > 34.0,
+            abs_u + 10.0,
+            torch.where(abs_u > 14.0, trans_mag, abs_u),
+        )
+        return torch.clamp(sign_u * comp_mag, -1000.0, 1000.0)
     du = torch.clamp(abs_u - 14.0, min=0.0, max=16.0)
     # du * 2.875 = (du << 1) + du - (du >> 3)
     trans_mag = 14.0 + du * 2.875
@@ -160,6 +177,75 @@ def apply_hw_friction_comp(pwm_duty: torch.Tensor, enable_comp: bool = True) -> 
     )
     pwm_comp = sign_u * comp_mag
     return torch.clamp(pwm_comp, -1000.0, 1000.0)
+
+
+def compute_sustain_lock_metrics(
+    pwm: np.ndarray,
+    dalpha: Optional[np.ndarray] = None,
+    pwm_thresh: float = 14.0,
+    dalpha_thresh: float = 0.02,
+    sample_dt_ms: float = 1.0,
+) -> Dict[str, float]:
+    """
+    Anti-reward-hacking static-friction self-lock metrics over contiguous dwell streaks.
+    Measures genuine sustained holds where |PWM| <= pwm_thresh (and |dalpha| < dalpha_thresh when supplied)
+    rather than point-wise zero-crossings.
+    """
+    pwm_arr = np.asarray(pwm, dtype=np.float64).reshape(-1)
+    n = int(pwm_arr.shape[0])
+    if n == 0:
+        return {
+            "quiet_pct": 0.0,
+            "arm_still_pct": 0.0,
+            "true_lock_pct": 0.0,
+            "sustain_50ms_pct": 0.0,
+            "sustain_100ms_pct": 0.0,
+            "sustain_200ms_pct": 0.0,
+            "sustain_500ms_pct": 0.0,
+            "mean_lock_streak_ms": 0.0,
+            "max_lock_streak_ms": 0.0,
+            "lock_runs": 0,
+            "cross14_hz": 0.0,
+        }
+    q_mask = np.abs(pwm_arr) <= float(pwm_thresh)
+    if dalpha is not None:
+        da_arr = np.asarray(dalpha, dtype=np.float64).reshape(-1)
+        still_mask = np.abs(da_arr) < float(dalpha_thresh)
+        lock_mask = q_mask & still_mask
+        arm_still_pct = 100.0 * float(np.mean(still_mask))
+    else:
+        arm_still_pct = 100.0 * float(np.mean(q_mask))
+        lock_mask = q_mask
+
+    m = lock_mask.astype(np.int32)
+    diff = np.diff(np.concatenate(([0], m, [0])))
+    starts = np.where(diff == 1)[0]
+    ends = np.where(diff == -1)[0]
+    lengths_ms = (ends - starts).astype(np.float64) * float(sample_dt_ms)
+
+    q_int = q_mask.astype(np.int32)
+    n_cross = int(np.sum(np.abs(np.diff(q_int))))
+    dur_sec = max(1e-6, (n * float(sample_dt_ms)) / 1000.0)
+
+    def _sustain_pct(min_ms: float) -> float:
+        if lengths_ms.size == 0:
+            return 0.0
+        kept = lengths_ms[lengths_ms >= min_ms]
+        return 100.0 * float(np.sum(kept)) / max(1e-6, float(n) * float(sample_dt_ms))
+
+    return {
+        "quiet_pct": 100.0 * float(np.mean(q_mask)),
+        "arm_still_pct": arm_still_pct,
+        "true_lock_pct": 100.0 * float(np.mean(lock_mask)),
+        "sustain_50ms_pct": _sustain_pct(50.0),
+        "sustain_100ms_pct": _sustain_pct(100.0),
+        "sustain_200ms_pct": _sustain_pct(200.0),
+        "sustain_500ms_pct": _sustain_pct(500.0),
+        "mean_lock_streak_ms": float(np.mean(lengths_ms)) if lengths_ms.size else 0.0,
+        "max_lock_streak_ms": float(np.max(lengths_ms)) if lengths_ms.size else 0.0,
+        "lock_runs": int(lengths_ms.size),
+        "cross14_hz": float(n_cross) / dur_sec,
+    }
 
 
 class FurutaTorchEnv:
@@ -175,12 +261,32 @@ class FurutaTorchEnv:
         domain_rand: bool = True,
         quantize_sensors: bool = True,
         use_hw_fric_comp: bool = True,
-        deadzone_rad: float = 0.006,  # 硬件真实 1 脉冲级微死区 (约 0.35° = 0.006 rad，消除单脉冲边沿极限环)
+        deadzone_rad: float = 0.0,  # 对齐 j280_hw_top.v & nn_state_preproc.v 无转臂位置死区
         ode_method: str = "heun",   # "heun" (2-substep Heun, 提速 5 倍且精度相差仅 0.002°) 或 "rk4"
-        max_zero_bias_rad: float = 0.004, # 传感器残余零位微偏扰动上限 (约 ±0.23° ~ ±0.35°)
-        dth_iir_alpha: float = 0.35,
-        theta_ma_weights: Tuple[float, float, float, float] = (0.40, 0.30, 0.20, 0.10),
+        max_zero_bias_rad: Optional[float] = None, # None -> auto by profile (0.012 legacy, 0.038 real_hw_2026)
+        adc_noise_lsb: Optional[float] = None,     # None -> auto by profile (0.0 legacy, 1.15 real_hw_2026)
+        dth_iir_alpha: float = 7872.0 / 65536.0,   # 对齐 angle_sensor_reader.v FILTER_ALPHA_Q16 = 7872 (~0.1201)
+        theta_ma_weights: Tuple[float, float, float, float] = (0.25, 0.25, 0.25, 0.25), # 对齐 j280_hw_top.v 4-tap 等权均值
+        use_nn_notch: Optional[bool] = None,       # None -> auto by profile (True legacy, False real_hw_2026)
+        b1_scale_range: Tuple[float, float] = (0.7, 1.4),
+        tau_c_scale_range: Tuple[float, float] = (0.65, 1.45),
+        v_dead_range: Tuple[float, float] = (0.06, 0.34),
+        profile: str = "legacy",                   # "legacy" (Triton-compatible) or "real_hw_2026"
+        J1_nom: Optional[float] = None,
+        motor_gain_nom: Optional[float] = None,
+        b1_nom: Optional[float] = None,
+        tau_c_nom: Optional[float] = None,
+        tau_c_static_ratio: Optional[float] = None,
+        v_stribeck: float = 0.08,
+        tau_p_c_nom: Optional[float] = None,
+        use_theta_deadzone: Optional[bool] = None,
+        fric_comp_mode: Optional[str] = None,
+        empirical_adc_jump: Optional[bool] = None,
+        adc_jump_probs: Optional[Tuple[float, ...]] = None,
     ):
+        self.profile = str(profile)
+        is_real_hw = (self.profile == "real_hw_2026")
+
         self.batch_size = batch_size
         self.device = torch.device(device)
         self.domain_rand = domain_rand
@@ -188,32 +294,49 @@ class FurutaTorchEnv:
         self.use_hw_fric_comp = use_hw_fric_comp
         self.deadzone_rad = deadzone_rad
         self.ode_method = ode_method
-        self.max_zero_bias_rad = max_zero_bias_rad
+        self.max_zero_bias_rad = float(max_zero_bias_rad) if max_zero_bias_rad is not None else (0.038 if is_real_hw else 0.012)
+        self.adc_noise_lsb = float(adc_noise_lsb) if adc_noise_lsb is not None else (1.15 if is_real_hw else 0.0)
         self.dth_iir_alpha = float(dth_iir_alpha)
         self.theta_ma_weights = tuple(float(w) for w in theta_ma_weights)
+        self.use_nn_notch = bool(use_nn_notch) if use_nn_notch is not None else (False if is_real_hw else True)
+        self.b1_scale_range = (float(b1_scale_range[0]), float(b1_scale_range[1]))
+        self.tau_c_scale_range = (float(tau_c_scale_range[0]), float(tau_c_scale_range[1]))
+        self.v_dead_range = (float(v_dead_range[0]), float(v_dead_range[1]))
 
-        # 实机辨识校准物理参数 (对齐 Gowin/scratch/mode2_control/predict_closed_loop_model_20261104.json 实测辨识值):
-        # 1. 考虑 1:20 减速箱折算转子惯量后 J1_eff = 0.0022 kg*m^2, 摆杆绕轴惯量 Jp = 0.000705 kg*m^2
-        # 2. 电机 + 1:20 减速箱实测有效加速度增益完美对齐:
-        #    ddalpha / PWM = +5.65 deg/s^2/PWM (+0.0985 rad/s^2/PWM)
-        #    ddtheta / PWM = -8.22 deg/s^2/PWM (-0.1434 rad/s^2/PWM)
-        # 3. 实测机械总起动死区: ~45~55 PWM (由 30 PWM / 0.36V 电刷压降死区 + 15~20 PWM 齿轮箱库仑摩擦 tau_c 组成)
+        # Physical parameters: default "legacy" preserves exact 0-ULP Triton parity;
+        # "real_hw_2026" aligns inertia, 1:20 gearbox Stribeck stiction, pivot friction cone, and ADC jump noise.
         self.L1 = 0.152
-        self.J1 = 0.00220
-        self.b1_nom = 0.0025
-        self.tau_c_nom = 0.0018
+        self.J1_nom = float(J1_nom) if J1_nom is not None else (0.00364 if is_real_hw else 0.00145)
+        self.J1 = self.J1_nom
+        self.motor_gain_nom = float(motor_gain_nom) if motor_gain_nom is not None else (1.80 if is_real_hw else 1.0)
+        self.b1_nom = float(b1_nom) if b1_nom is not None else (0.026 if is_real_hw else 0.0025)
+        self.tau_c_nom = float(tau_c_nom) if tau_c_nom is not None else (0.0831 if is_real_hw else 0.0012)
+        self.tau_c_static_ratio = float(tau_c_static_ratio) if tau_c_static_ratio is not None else (1.03 if is_real_hw else 1.0)
+        self.v_stribeck = float(v_stribeck)
+        self.tau_p_c_nom = float(tau_p_c_nom) if tau_p_c_nom is not None else (0.00072 if is_real_hw else 0.0)
+
+        self.use_theta_deadzone = bool(use_theta_deadzone) if use_theta_deadzone is not None else (False if is_real_hw else True)
+        self.fric_comp_mode = str(fric_comp_mode) if fric_comp_mode is not None else ("mute_only" if is_real_hw else "legacy_steep")
+        self.empirical_adc_jump = bool(empirical_adc_jump) if empirical_adc_jump is not None else (True if is_real_hw else False)
+        # Empirical stationary 10-bit ADC jump offsets [-3, -2, -1, 0, +1, +2, +3] LSB (from log/telemetry_20261116_184550.csv)
+        default_jump_probs = (0.0212, 0.1214, 0.2206, 0.2737, 0.2206, 0.1214, 0.0212)
+        probs = tuple(float(p) for p in (adc_jump_probs if adc_jump_probs is not None else default_jump_probs))
+        probs_sum = max(1e-8, sum(probs))
+        self.adc_jump_probs = tuple(p / probs_sum for p in probs)
+        self._adc_jump_cdf = torch.cumsum(torch.tensor(self.adc_jump_probs, device=self.device, dtype=torch.float32), dim=0)
+        self._adc_jump_vals = torch.tensor([-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0], device=self.device, dtype=torch.float32)
 
         self.l2 = 0.075
         self.m2_nom = 0.090
-        self.Jp_nom = 0.000705
+        self.Jp_nom = 0.000600
         self.b2_nom = 0.00015
         self.g = 9.81
 
         self.V_max = 12.0
         self.Rm_nom = 4.0
-        self.Kt_nom = 0.0916      # km_nom = 0.0229 N*m/V -> ddalpha/PWM = +5.65 deg/s^2, ddtheta/PWM = -8.22 deg/s^2
-        self.Kb_nom = 0.0916
-        self.v_dead_nom = 0.36    # 30 PWM (0.36V) 电刷/H桥死区 + tau_c 库仑摩擦 -> 总起动死区 ~48 PWM
+        self.Kt_nom = 0.150       # km_nom = 0.0375 N*m/V (实机 J280 高带宽/快响应校准中值)
+        self.Kb_nom = 0.150
+        self.v_dead_nom = 0.35 if is_real_hw else 0.14    # 实机电刷+驱动死区 (~0.35V in real_hw_2026)
 
         if self.ode_method == "heun":
             self.dt_phys = 0.0005
@@ -229,6 +352,7 @@ class FurutaTorchEnv:
         self._theta_ma4_buf = torch.zeros((4, B), device=dev, dtype=torch.float32)
         self._theta_fir8_buf = torch.zeros((8, B), device=dev, dtype=torch.float32)
         self._alpha_fir16_buf = torch.zeros((16, B), device=dev, dtype=torch.float32)
+        self._notch_buf = torch.zeros((4, B), device=dev, dtype=torch.float32)  # [nx1, nx2, ny1, ny2]
         self._ma4_ptr = 0
         self._fir8_ptr = 0
         self._fir16_ptr = 0
@@ -237,7 +361,17 @@ class FurutaTorchEnv:
         self._ma_w_tensor = torch.tensor(self.theta_ma_weights, device=dev, dtype=torch.float32).unsqueeze(1)
 
         self._custom_get_obs = type(self).get_observation is not FurutaTorchEnv.get_observation
-        self._use_triton_fast = (_HAS_TRITON and dev.type == "cuda" and not self._custom_get_obs)
+        self._uses_legacy_triton_physics = (
+            self.profile == "legacy"
+            and abs(self.J1_nom - 0.00145) < 1e-9
+            and abs(self.motor_gain_nom - 1.0) < 1e-9
+            and self.tau_p_c_nom == 0.0
+            and abs(self.tau_c_static_ratio - 1.0) < 1e-9
+            and self.use_theta_deadzone
+            and self.fric_comp_mode == "legacy_steep"
+            and not self.empirical_adc_jump
+        )
+        self._use_triton_fast = (_HAS_TRITON and dev.type == "cuda" and not self._custom_get_obs and self._uses_legacy_triton_physics)
 
         self.reset()
 
@@ -342,32 +476,53 @@ class FurutaTorchEnv:
                     torch.where(mode_draw < 0.50, tgt_near, tgt_step),
                 )
 
-        # 域随机化参数 (Domain Randomization: 覆盖实机 50~60 PWM 静摩擦死区与线缆零漂)
+        # 域随机化参数 (Domain Randomization: 覆盖实机高低增益角点、低死区至高死区与零偏抖动)
+        adc_step_rad = (2.0 * math.pi) / 1024.0
         if self.domain_rand:
-            self.motor_gain_scale = torch.empty(B, device=dev).uniform_(0.85, 1.15)
-            self.b1 = self.b1_nom * torch.empty(B, device=dev).uniform_(0.7, 1.4)
-            self.tau_c = self.tau_c_nom * torch.empty(B, device=dev).uniform_(0.7, 1.4)
+            if self._uses_legacy_triton_physics:
+                self.motor_gain_scale = torch.empty(B, device=dev).uniform_(0.68, 1.45)
+                self.J1_eff = torch.full((B,), self.J1_nom, device=dev)
+                self.tau_p_c = torch.zeros(B, device=dev)
+            else:
+                self.motor_gain_scale = self.motor_gain_nom * torch.empty(B, device=dev).uniform_(0.78, 1.25)
+                self.J1_eff = self.J1_nom * torch.empty(B, device=dev).uniform_(0.85, 1.15)
+                self.tau_p_c = self.tau_p_c_nom * torch.empty(B, device=dev).uniform_(0.65, 1.35)
+            self.b1 = self.b1_nom * torch.empty(B, device=dev).uniform_(*self.b1_scale_range)
+            self.tau_c = self.tau_c_nom * torch.empty(B, device=dev).uniform_(*self.tau_c_scale_range)
             # 正反转非对称摩擦力矩 (模拟换向器电刷与齿轮偏载)
             self.tau_c_pos = self.tau_c * torch.empty(B, device=dev).uniform_(0.88, 1.12)
             self.tau_c_neg = self.tau_c * torch.empty(B, device=dev).uniform_(0.88, 1.12)
-            # 真实硬件电刷压降死区 ~30 PWM (0.36V)，配合 tau_c 库仑摩擦构成 45~55 PWM 总起动死区
-            self.v_dead_pos = torch.empty(B, device=dev).uniform_(0.30, 0.44)
-            self.v_dead_neg = torch.empty(B, device=dev).uniform_(0.30, 0.44)
-            # 传感器残余零位微偏 (依据外部审查专家建议，控制在 ±0.35° = ±0.006 rad，避免将内环冲刷成死区)
+            self.tau_c_static_pos = self.tau_c_pos * self.tau_c_static_ratio
+            self.tau_c_static_neg = self.tau_c_neg * self.tau_c_static_ratio
+            # 覆盖从低死区高灵敏实机到高静摩擦减速箱破摩死区
+            self.v_dead_pos = torch.empty(B, device=dev).uniform_(*self.v_dead_range)
+            self.v_dead_neg = torch.empty(B, device=dev).uniform_(*self.v_dead_range)
+            # 传感器残余零位微偏 (legacy 覆盖 ±0.7°, real_hw_2026 覆盖实测 3180~3220 即 ±2.2°)
             self.theta_zero_bias = torch.empty(B, device=dev).uniform_(-self.max_zero_bias_rad, self.max_zero_bias_rad)
+            if self.adc_noise_lsb > 0.0:
+                self.theta_noise_std = torch.empty(B, device=dev).uniform_(0.0, self.adc_noise_lsb * adc_step_rad)
+            else:
+                self.theta_noise_std = torch.zeros(B, device=dev)
         else:
-            self.motor_gain_scale = torch.ones(B, device=dev)
+            self.motor_gain_scale = torch.full((B,), self.motor_gain_nom, device=dev)
+            self.J1_eff = torch.full((B,), self.J1_nom, device=dev)
             self.b1 = torch.full((B,), self.b1_nom, device=dev)
             self.tau_c = torch.full((B,), self.tau_c_nom, device=dev)
             self.tau_c_pos = self.tau_c.clone()
             self.tau_c_neg = self.tau_c.clone()
+            self.tau_c_static_pos = self.tau_c_pos * self.tau_c_static_ratio
+            self.tau_c_static_neg = self.tau_c_neg * self.tau_c_static_ratio
+            self.tau_p_c = torch.full((B,), self.tau_p_c_nom, device=dev)
             self.v_dead_pos = torch.full((B,), self.v_dead_nom, device=dev)
             self.v_dead_neg = torch.full((B,), self.v_dead_nom, device=dev)
             self.theta_zero_bias = torch.zeros(B, device=dev)
+            self.theta_noise_std = torch.full((B,), self.adc_noise_lsb * adc_step_rad, device=dev)
+
+        self.last_stick_arm = torch.zeros(B, device=dev, dtype=torch.bool)
+        self.last_stick_pend = torch.zeros(B, device=dev, dtype=torch.bool)
 
         # 初始化硬件滤波流水线历史状态 (对齐 angle_sensor_reader.v & j280_hw_top.v)
         # 用与传感器量化对齐的初值初始化历史队列，消除前 8~16ms 虚假的量化阶跃速度尖峰
-        adc_step_rad = (2.0 * math.pi) / 1024.0
         enc_step_rad = (2.0 * math.pi) / 1040.0
         theta_init = self.state[:, 2] + self.theta_zero_bias
         dtheta_init = self.state[:, 3]
@@ -384,11 +539,14 @@ class FurutaTorchEnv:
         self._theta_ma4_buf = theta_hist_q[:4].clone()
         self._theta_fir8_buf = theta_hist_q.clone()
         self._alpha_fir16_buf = alpha_hist_q.clone()
+        self._notch_buf = theta_hist_q[0:1].repeat(4, 1).clone()  # [nx1, nx2, ny1, ny2] 静态稳态预装载
         self._ma4_ptr = 0
         self._fir8_ptr = 0
         self._fir16_ptr = 0
         self.dtheta_iir = dtheta_init.clone()
         self.dalpha_iir = dalpha_init.clone()
+        dalpha_sat = 229376.0 / 17039.36
+        self._last_dalpha_blend = torch.clamp(dalpha_init, -dalpha_sat, dalpha_sat)
 
         # 上一拍控制量记忆 (模拟 1ms 采样-输出延迟 z^-1 与 u_prev_q88)
         self.u_prev_q88 = torch.zeros(B, device=dev)
@@ -405,30 +563,63 @@ class FurutaTorchEnv:
         q = torch.round(val / step) * step
         return val + (q - val).detach()
 
-    def get_observation(self) -> Dict[str, torch.Tensor]:
+    def _effective_theta_bias(self) -> torch.Tensor:
+        if self.empirical_adc_jump and self.adc_noise_lsb > 0.0:
+            adc_step_rad = (2.0 * math.pi) / 1024.0
+            u = torch.rand_like(self.theta_zero_bias)
+            idx = torch.searchsorted(self._adc_jump_cdf, u).clamp(0, len(self._adc_jump_vals) - 1)
+            jump_rad = self._adc_jump_vals[idx] * adc_step_rad * (self.adc_noise_lsb / 1.15)
+            return self.theta_zero_bias + jump_rad
+        if self.adc_noise_lsb <= 0.0:
+            return self.theta_zero_bias
+        return self.theta_zero_bias + torch.randn_like(self.theta_zero_bias) * self.theta_noise_std
+
+    def get_observation(
+        self,
+        theta_bias_override: Optional[torch.Tensor] = None,
+    ) -> Dict[str, torch.Tensor]:
         """计算当前节拍经过 FPGA 传感器滤波链路后的定点状态与 Q8.8 网络输入"""
         # 1. 摆杆角度采样 + 10-bit ADC 量化 (1 LSB = 2*pi/1024 = 0.0061359 rad)
         adc_step_rad = (2.0 * math.pi) / 1024.0
-        raw_theta = self.state[:, 2] + self.theta_zero_bias
+        bias_t = theta_bias_override if theta_bias_override is not None else self._effective_theta_bias()
+        raw_theta = self.state[:, 2] + bias_t
         theta_meas = self._quantize_ste(raw_theta, adc_step_rad)
+
+        if self.use_nn_notch:
+            nx1 = self._notch_buf[0]
+            nx2 = self._notch_buf[1]
+            ny1 = self._notch_buf[2]
+            ny2 = self._notch_buf[3]
+            a_n = theta_meas + nx2 - 2.0 * ny2
+            b_n = ny1 - nx1
+            theta_flt = ny2 + _NN_NOTCH_B0 * a_n + _NN_NOTCH_NA1 * b_n
+            if torch.is_grad_enabled():
+                self._notch_buf = torch.stack([theta_meas, nx1, theta_flt, ny1], dim=0)
+            else:
+                self._notch_buf[1] = nx1.clone()
+                self._notch_buf[0] = theta_meas
+                self._notch_buf[3] = ny1.clone()
+                self._notch_buf[2] = theta_flt
+        else:
+            theta_flt = theta_meas
 
         if torch.is_grad_enabled():
             self._normalize_ring_buffers()
-            self._theta_ma4_buf = torch.cat([theta_meas.unsqueeze(0), self._theta_ma4_buf[:3]], dim=0)
+            self._theta_ma4_buf = torch.cat([theta_flt.unsqueeze(0), self._theta_ma4_buf[:3]], dim=0)
             theta_ma4 = (self._theta_ma4_buf * self._ma_w_tensor).sum(dim=0)
 
             theta_old8 = self._theta_fir8_buf[7]
-            self._theta_fir8_buf = torch.cat([theta_meas.unsqueeze(0), self._theta_fir8_buf[:7]], dim=0)
+            self._theta_fir8_buf = torch.cat([theta_flt.unsqueeze(0), self._theta_fir8_buf[:7]], dim=0)
         else:
             ma_new = (self._ma4_ptr - 1) & 3
             ma_0 = self._ma4_ptr
             ma_1 = (self._ma4_ptr + 1) & 3
             ma_2 = (self._ma4_ptr + 2) & 3
-            self._theta_ma4_buf[ma_new] = theta_meas
+            self._theta_ma4_buf[ma_new] = theta_flt
             self._ma4_ptr = ma_new
             w0, w1, w2, w3 = self.theta_ma_weights
             theta_ma4 = (
-                w0 * theta_meas
+                w0 * theta_flt
                 + w1 * self._theta_ma4_buf[ma_0]
                 + w2 * self._theta_ma4_buf[ma_1]
                 + w3 * self._theta_ma4_buf[ma_2]
@@ -436,24 +627,26 @@ class FurutaTorchEnv:
 
             fir8_new = (self._fir8_ptr - 1) & 7
             theta_old8 = self._theta_fir8_buf[fir8_new].clone()
-            self._theta_fir8_buf[fir8_new] = theta_meas
+            self._theta_fir8_buf[fir8_new] = theta_flt
             self._fir8_ptr = fir8_new
 
-        dtheta_raw = (theta_meas - theta_old8) * 125.0  # / 8ms
+        dtheta_raw = (theta_flt - theta_old8) * 125.0  # / 8ms
         self.dtheta_iir = self.dtheta_iir + self.dth_iir_alpha * (dtheta_raw - self.dtheta_iir)
 
-        # 摆杆软死区 (THETA_DEADZONE_1LSB_Q16 = 515, ~0.450°)
-        # 对齐 j280_hw_top.v: theta_err_mode0_deadzone
-        theta_dz_rad = 515.0 / 65536.0
-        theta_deadzone = torch.where(
-            theta_ma4 > theta_dz_rad,
-            theta_ma4 - theta_dz_rad,
-            torch.where(
-                theta_ma4 < -theta_dz_rad,
-                theta_ma4 + theta_dz_rad,
-                torch.zeros_like(theta_ma4),
-            ),
-        )
+        # 摆杆软死区 (THETA_DEADZONE_1LSB_Q16 = 515, ~0.450°; 可由 use_theta_deadzone=False 解除蒙蔽)
+        if self.use_theta_deadzone:
+            theta_dz_rad = 515.0 / 65536.0
+            theta_deadzone = torch.where(
+                theta_ma4 > theta_dz_rad,
+                theta_ma4 - theta_dz_rad,
+                torch.where(
+                    theta_ma4 < -theta_dz_rad,
+                    theta_ma4 + theta_dz_rad,
+                    torch.zeros_like(theta_ma4),
+                ),
+            )
+        else:
+            theta_deadzone = theta_ma4
 
         # 摆杆微动角速度软衰减 (dtheta_soft_thresh_q16 = 29491, ~0.45 rad/s 下衰减 50%, C0 连续)
         # 对齐 j280_hw_top.v: dtheta_mode0_soft
@@ -471,21 +664,25 @@ class FurutaTorchEnv:
         )
 
         # 2. 转臂编码器采样 + 1040 CPR 量化 (1 pulse = 2*pi/1040 = 0.0060415 rad)
+        # 对齐 encoder_quad_reader.v (8-Tap FIR + 0.05 IIR) 与 j280_hw_top.v (±229376 ctrl_q16/s 限幅 + 0.25 IIR)
         enc_step_rad = (2.0 * math.pi) / 1040.0
         alpha_meas = self._quantize_ste(self.state[:, 0], enc_step_rad)
         if torch.is_grad_enabled():
-            alpha_old16 = self._alpha_fir16_buf[15]
+            alpha_old8 = self._alpha_fir16_buf[7]
             self._alpha_fir16_buf = torch.cat([alpha_meas.unsqueeze(0), self._alpha_fir16_buf[:15]], dim=0)
         else:
+            old8_slot = (self._fir16_ptr + 7) & 15
+            alpha_old8 = self._alpha_fir16_buf[old8_slot].clone()
             fir16_new = (self._fir16_ptr - 1) & 15
-            alpha_old16 = self._alpha_fir16_buf[fir16_new].clone()
             self._alpha_fir16_buf[fir16_new] = alpha_meas
             self._fir16_ptr = fir16_new
 
-        dalpha_raw = (alpha_meas - alpha_old16) * 62.5  # / 16ms
-        self.dalpha_iir = self.dalpha_iir + 0.125 * (dalpha_raw - self.dalpha_iir)
-        # 对齐 j280_hw_top.v 2259 行的快慢混合速度阻尼通道 (25% 即时 + 75% IIR)
-        dalpha_blend = 0.25 * dalpha_raw + 0.75 * self.dalpha_iir
+        dalpha_raw8 = (alpha_meas - alpha_old8) * 125.0  # / 8ms
+        dalpha_sat = 229376.0 / 17039.36
+        # Phase 2 0-Lag 对齐: encoder_quad_reader 在 sample_done 同拍先更新 dalpha_iir，j280_hw_top 再混合新值
+        self.dalpha_iir = self.dalpha_iir + 0.05 * (dalpha_raw8 - self.dalpha_iir)
+        enc_clamped = torch.clamp(self.dalpha_iir, -dalpha_sat, dalpha_sat)
+        dalpha_blend = 0.75 * self._last_dalpha_blend + 0.25 * enc_clamped
 
         self._last_theta_deadzone = theta_deadzone
         self._last_dtheta_soft = dtheta_soft
@@ -591,31 +788,37 @@ class FurutaTorchEnv:
         b_emf = (self.Kt_nom * self.Kb_nom / self.Rm_nom) * self.motor_gain_scale
         tau_motor = km * v_eff - b_emf * dalpha
 
-        J0 = self.J1 + self.m2_nom * (self.L1 ** 2)
+        J0 = self.J1_eff + self.m2_nom * (self.L1 ** 2)
         Jp = self.Jp_nom
         m11 = J0 + Jp * (sin_th ** 2)
         m12 = self.m2_nom * self.L1 * self.l2 * cos_th
         m22 = Jp
 
-        # 计算摆杆广义动力学受力 f2 (含重力、离心力、阻尼与外部扰动力矩)
+        # Smooth potentiometer/pivot friction during integration (coupled Karnopp handles exact stiction post-step)
+        tau_p_coulomb = (
+            self.tau_p_c * torch.tanh(dtheta / 0.015)
+            if self.tau_p_c_nom > 0.0
+            else 0.0
+        )
+
+        # 计算摆杆广义动力学受力 f2 (含重力、离心力、阻尼与摆轴摩擦、外部扰动力矩)
         f2 = (
             self.m2_nom * self.g * self.l2 * sin_th
             + 0.5 * Jp * sin_2th * (dalpha ** 2)
             - self.b2_nom * dtheta
+            - tau_p_coulomb
             + (disturb_pend_torque if disturb_pend_torque is not None else 0.0)
         )
 
-        # 不含干摩擦时的转臂合力矩 f1_no_fric
-        f1_no_fric = (
-            tau_motor
-            - self.b1 * dalpha
-            - Jp * sin_2th * dalpha * dtheta
-            + self.m2_nom * self.L1 * self.l2 * sin_th * (dtheta ** 2)
-        )
+        # RK4/Heun 子步内 C^inf 光滑库仑/Stribeck 摩擦
+        tau_c_kin = torch.where(dalpha >= 0.0, self.tau_c_pos, self.tau_c_neg)
+        if self.tau_c_static_ratio != 1.0 or self.tau_p_c_nom > 0.0:
+            tau_c_stat = torch.where(dalpha >= 0.0, self.tau_c_static_pos, self.tau_c_static_neg)
+            tau_c_eff = tau_c_kin + (tau_c_stat - tau_c_kin) * torch.exp(-((dalpha / self.v_stribeck) ** 2))
+            tau_coulomb = tau_c_eff * torch.tanh(dalpha / 0.015)
+        else:
+            tau_coulomb = tau_c_kin * torch.tanh(50.0 * dalpha)
 
-        # RK4 子步内部采用 C^inf 光滑库仑摩擦，保证 4 阶 RK4 积分精度与 BPTT 梯度完全平滑
-        tau_c_eff = torch.where(dalpha >= 0.0, self.tau_c_pos, self.tau_c_neg)
-        tau_coulomb = tau_c_eff * torch.tanh(50.0 * dalpha)
         f1 = (
             tau_motor
             - self.b1 * dalpha
@@ -634,24 +837,29 @@ class FurutaTorchEnv:
         self,
         u_q88: torch.Tensor,
         disturb_pend_torque: Optional[torch.Tensor] = None,
+        theta_bias_override: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Fast differentiable 1ms step returning only (x_q88, pwm_cmd) for BPTT loops."""
         if self._use_triton_fast and self.ode_method == "heun" and torch.is_grad_enabled():
             self._normalize_ring_buffers()
+            bias_t = theta_bias_override if theta_bias_override is not None else self._effective_theta_bias()
             (
                 state_out, u_prev_out, pwm_prev_out,
                 ma4_out, fir8_out, dth_iir_out, fir16_out, da_iir_out,
                 thdz_out, dthsoft_out, almeas_out, dalblend_out,
-                x_out, pwm_cmd,
+                notch_out, x_out, pwm_cmd,
             ) = _triton_ops.triton_furuta_step_bptt(
                 self.state, u_q88, self.pwm_prev,
                 self._theta_ma4_buf, self._theta_fir8_buf, self.dtheta_iir,
                 self._alpha_fir16_buf, self.dalpha_iir,
                 self.applied_target_alpha, disturb_pend_torque,
                 self.motor_gain_scale, self.b1, self.tau_c_pos, self.tau_c_neg,
-                self.v_dead_pos, self.v_dead_neg, self.theta_zero_bias,
+                self.v_dead_pos, self.v_dead_neg, bias_t,
                 self.deadzone_rad, self.dth_iir_alpha, self.theta_ma_weights,
                 self.use_hw_fric_comp, self.quantize_sensors,
+                dalblend_in=self._last_dalpha_blend,
+                notch_in=self._notch_buf,
+                use_nn_notch=self.use_nn_notch,
             )
             self.state = state_out
             self.u_prev_q88 = u_prev_out
@@ -661,6 +869,7 @@ class FurutaTorchEnv:
             self.dtheta_iir = dth_iir_out
             self._alpha_fir16_buf = fir16_out
             self.dalpha_iir = da_iir_out
+            self._notch_buf = notch_out
             self._ma4_ptr = 0
             self._fir8_ptr = 0
             self._fir16_ptr = 0
@@ -670,13 +879,18 @@ class FurutaTorchEnv:
             self._last_dalpha_blend = dalblend_out
             return x_out, pwm_cmd
 
-        obs, pwm_cmd = self.step(u_q88, disturb_pend_torque=disturb_pend_torque)
+        obs, pwm_cmd = self.step(
+            u_q88,
+            disturb_pend_torque=disturb_pend_torque,
+            theta_bias_override=theta_bias_override,
+        )
         return obs["x_q88"], pwm_cmd
 
     def step(
         self,
         u_q88: torch.Tensor,
         disturb_pend_torque: Optional[torch.Tensor] = None,
+        theta_bias_override: Optional[torch.Tensor] = None,
     ) -> Tuple[Dict[str, torch.Tensor], torch.Tensor]:
         """
         推进 1ms 控制周期 (Heun 2 次或 RK4 5 次子步):
@@ -690,13 +904,14 @@ class FurutaTorchEnv:
                 x_out = torch.empty((B, 6), device=dev, dtype=torch.float32)
                 pwm_cmd = torch.empty(B, device=dev, dtype=torch.float32)
                 aux_obs = torch.empty((5, B), device=dev, dtype=torch.float32)
+                bias_t = theta_bias_override if theta_bias_override is not None else self._effective_theta_bias()
                 self._ma4_ptr, self._fir8_ptr, self._fir16_ptr = _triton_ops.triton_furuta_step_inplace(
                     self.state, u_q88, self.u_prev_q88, self.pwm_prev,
                     self._theta_ma4_buf, self._theta_fir8_buf, self.dtheta_iir,
                     self._alpha_fir16_buf, self.dalpha_iir,
                     self.applied_target_alpha, disturb_pend_torque,
                     self.motor_gain_scale, self.b1, self.tau_c_pos, self.tau_c_neg,
-                    self.v_dead_pos, self.v_dead_neg, self.theta_zero_bias,
+                    self.v_dead_pos, self.v_dead_neg, bias_t,
                     self._last_theta_deadzone, self._last_dtheta_soft,
                     self._last_alpha_meas, self._last_dalpha_blend,
                     x_out, pwm_cmd,
@@ -705,6 +920,8 @@ class FurutaTorchEnv:
                     self.use_hw_fric_comp, self.quantize_sensors,
                     self.ode_method != "heun",
                     aux_obs=aux_obs,
+                    notch_buf=self._notch_buf,
+                    use_nn_notch=self.use_nn_notch,
                 )
                 obs = {
                     "x_q88": x_out,
@@ -717,7 +934,11 @@ class FurutaTorchEnv:
                 }
                 return obs, pwm_cmd
             elif self.ode_method == "heun":
-                x_out, pwm_cmd = self.step_bptt_x(u_q88, disturb_pend_torque=disturb_pend_torque)
+                x_out, pwm_cmd = self.step_bptt_x(
+                    u_q88,
+                    disturb_pend_torque=disturb_pend_torque,
+                    theta_bias_override=theta_bias_override,
+                )
                 theta_q16 = self._last_theta_deadzone * 65536.0
                 dtheta_q16 = self._last_dtheta_soft * 65536.0
                 alpha_err_phys = self._last_alpha_meas - self.applied_target_alpha
@@ -744,10 +965,15 @@ class FurutaTorchEnv:
                 return obs, pwm_cmd
 
         pwm_cmd = u_q88_to_pwm(u_q88)
-        pwm_applied = apply_hw_friction_comp(pwm_cmd, enable_comp=self.use_hw_fric_comp)
+        pwm_applied = apply_hw_friction_comp(
+            pwm_cmd,
+            enable_comp=self.use_hw_fric_comp,
+            mode=self.fric_comp_mode,
+        )
 
         # 考虑 30us 推理延时: 97% 当前拍 + 3% 上一拍
-        pwm_eff = 0.97 * pwm_applied + 0.03 * self.pwm_prev
+        # 0.1ms 等效执行器开关/传输延迟，与 triton_ops.py 严格对齐
+        pwm_eff = 0.90 * pwm_applied + 0.10 * self.pwm_prev
         v_motor = (pwm_eff / 1000.0) * self.V_max
 
         dt = self.dt_phys
@@ -765,7 +991,7 @@ class FurutaTorchEnv:
                 k4 = self._derivatives(s + dt * k3, v_motor, disturb_pend_torque)
                 s = s + (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
 
-        # 积分后物理状态更新: 判断静摩擦自锁 (当 |dalpha| < 0.005 rad/s 且净驱动力矩 <= tau_c 时锁死 dalpha = 0)
+        # 积分后物理状态更新: 耦合 2-DOF Karnopp 静摩擦自锁检查
         alpha = s[:, 0]
         dalpha = s[:, 1]
         theta = s[:, 2]
@@ -788,7 +1014,7 @@ class FurutaTorchEnv:
         b_emf = (self.Kt_nom * self.Kb_nom / self.Rm_nom) * self.motor_gain_scale
         tau_motor = km * v_eff - b_emf * dalpha
 
-        f2 = (
+        f2_no_fric = (
             self.m2_nom * self.g * self.l2 * sin_th
             + 0.5 * self.Jp_nom * sin_2th * (dalpha ** 2)
             - self.b2_nom * dtheta
@@ -800,19 +1026,50 @@ class FurutaTorchEnv:
             - self.Jp_nom * sin_2th * dalpha * dtheta
             + self.m2_nom * self.L1 * self.l2 * sin_th * (dtheta ** 2)
         )
+        J0 = self.J1_eff + self.m2_nom * (self.L1 ** 2)
+        m11 = J0 + self.Jp_nom * (sin_th ** 2)
         m12 = self.m2_nom * self.L1 * self.l2 * cos_th
         m22 = self.Jp_nom
-        tau_drive_net = f1_no_fric - (m12 / m22) * f2
 
-        tau_c_eff = torch.where(dalpha >= 0.0, self.tau_c_pos, self.tau_c_neg)
-        is_stiction = (torch.abs(dalpha) < 0.005) & (torch.abs(tau_drive_net) <= tau_c_eff)
-        dalpha_latched = torch.where(is_stiction, torch.zeros_like(dalpha), dalpha)
-        self.state = torch.stack([alpha, dalpha_latched, theta, dtheta], dim=-1)
+        if self.tau_p_c_nom > 0.0 or self.tau_c_static_ratio != 1.0:
+            tau_a_stat = torch.where(dalpha >= 0.0, self.tau_c_static_pos, self.tau_c_static_neg)
+            tau_a_kin = torch.where(dalpha >= 0.0, self.tau_c_pos, self.tau_c_neg)
+            arm_slow = torch.abs(dalpha) < 0.008
+            pend_slow = torch.abs(dtheta) < 0.008
+
+            # Regime 1: both stuck (ddalpha=0, ddtheta=0)
+            both_stick = arm_slow & pend_slow & (torch.abs(f1_no_fric) <= tau_a_stat) & (torch.abs(f2_no_fric) <= self.tau_p_c)
+            # Regime 2: arm stuck, pendulum free (ddalpha=0 => ddtheta = (f2_no_fric - tau_p_coulomb)/m22)
+            tau_p_coul = self.tau_p_c * torch.tanh(dtheta / 0.015)
+            ddtheta_arm_stuck = (f2_no_fric - tau_p_coul) / m22
+            tau_a_req = f1_no_fric - m12 * ddtheta_arm_stuck
+            arm_only_stick = arm_slow & (~both_stick) & (torch.abs(tau_a_req) <= tau_a_stat)
+            # Regime 3: pendulum stuck, arm moving (ddtheta=0 => ddalpha = (f1_no_fric - tau_a_coul)/m11)
+            tau_a_coul = tau_a_kin * torch.tanh(dalpha / 0.015)
+            ddalpha_pend_stuck = (f1_no_fric - tau_a_coul) / m11
+            tau_p_req = f2_no_fric - m12 * ddalpha_pend_stuck
+            pend_only_stick = pend_slow & (~both_stick) & (~arm_only_stick) & (torch.abs(tau_p_req) <= self.tau_p_c)
+
+            stick_arm = both_stick | arm_only_stick
+            stick_pend = both_stick | pend_only_stick
+            dalpha_latched = torch.where(stick_arm, torch.zeros_like(dalpha), dalpha)
+            dtheta_latched = torch.where(stick_pend, torch.zeros_like(dtheta), dtheta)
+            self.last_stick_arm = stick_arm.detach()
+            self.last_stick_pend = stick_pend.detach()
+            self.state = torch.stack([alpha, dalpha_latched, theta, dtheta_latched], dim=-1)
+        else:
+            tau_drive_net = f1_no_fric - (m12 / m22) * f2_no_fric
+            tau_c_eff = torch.where(dalpha >= 0.0, self.tau_c_pos, self.tau_c_neg)
+            is_stiction = (torch.abs(dalpha) < 0.005) & (torch.abs(tau_drive_net) <= tau_c_eff)
+            dalpha_latched = torch.where(is_stiction, torch.zeros_like(dalpha), dalpha)
+            self.last_stick_arm = is_stiction.detach()
+            self.last_stick_pend = torch.zeros_like(is_stiction, dtype=torch.bool)
+            self.state = torch.stack([alpha, dalpha_latched, theta, dtheta], dim=-1)
 
         self.u_prev_q88 = sat_signed(u_q88, -2560, 2560)
         self.pwm_prev = pwm_applied
 
-        obs = self.get_observation()
+        obs = self.get_observation(theta_bias_override=theta_bias_override)
         return obs, pwm_cmd
 
     def detach_state(self) -> Dict[str, torch.Tensor]:
@@ -823,6 +1080,7 @@ class FurutaTorchEnv:
         self.applied_target_alpha = self.applied_target_alpha.detach()
         self._theta_ma4_buf = self._theta_ma4_buf.detach()
         self._theta_fir8_buf = self._theta_fir8_buf.detach()
+        self._notch_buf = self._notch_buf.detach()
         self.dtheta_iir = self.dtheta_iir.detach()
         self._alpha_fir16_buf = self._alpha_fir16_buf.detach()
         self.dalpha_iir = self.dalpha_iir.detach()
@@ -842,6 +1100,7 @@ class FurutaTorchEnv:
         out_scale: Optional[torch.Tensor] = None,
         record_deg_pwm: bool = True,
         record_states_xs: bool = False,
+        theta_noise: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         """Single-launch GPU closed-loop rollout for 6-32-32-1 MLPControllerQ88 (falls back to loop on CPU)."""
         if self._use_triton_fast:
@@ -864,6 +1123,7 @@ class FurutaTorchEnv:
                 targets=targets, disturbs=disturbs,
                 x_scale=x_scale, out_scale=out_scale,
                 record_deg_pwm=record_deg_pwm, record_states_xs=record_states_xs,
+                theta_noise=theta_noise,
             )
 
         # Fallback PyTorch loop
@@ -892,7 +1152,8 @@ class FurutaTorchEnv:
                 if out_scale is not None:
                     u = torch.clamp(torch.round(u * out_scale.to(device=dev)), -2560.0, 2560.0)
                 dist_t = disturbs[t] if disturbs is not None else None
-                obs, pwm_c = self.step(u, disturb_pend_torque=dist_t)
+                bias_t = (self.theta_zero_bias + theta_noise[t]) if theta_noise is not None else None
+                obs, pwm_c = self.step(u, disturb_pend_torque=dist_t, theta_bias_override=bias_t)
                 if record_deg_pwm:
                     th_rec[t] = self.state[:, 2] * rad_to_deg
                     al_rec[t] = self.state[:, 0] * rad_to_deg
@@ -913,6 +1174,7 @@ class FurutaTorchEnv:
         record_deg_pwm: bool = True,
         record_states_xs_ys: bool = False,
         expert_fn=None,
+        theta_noise: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         """Single-launch GPU closed-loop rollout for the Q8.8 nonlinear expert policy."""
         if self._use_triton_fast:
@@ -920,6 +1182,7 @@ class FurutaTorchEnv:
                 self, steps,
                 targets=targets, disturbs=disturbs, noise=noise,
                 record_deg_pwm=record_deg_pwm, record_states_xs_ys=record_states_xs_ys,
+                theta_noise=theta_noise,
             )
         if expert_fn is None:
             raise RuntimeError("expert_fn required for CPU fallback in rollout_expert")
@@ -946,7 +1209,8 @@ class FurutaTorchEnv:
                     st_rec[t] = self.state
                 u = torch.clamp(y_exp + noise[t], -2560.0, 2560.0) if noise is not None else y_exp
                 dist_t = disturbs[t] if disturbs is not None else None
-                obs, pwm_c = self.step(u, disturb_pend_torque=dist_t)
+                bias_t = (self.theta_zero_bias + theta_noise[t]) if theta_noise is not None else None
+                obs, pwm_c = self.step(u, disturb_pend_torque=dist_t, theta_bias_override=bias_t)
                 if record_deg_pwm:
                     th_rec[t] = self.state[:, 2] * rad_to_deg
                     al_rec[t] = self.state[:, 0] * rad_to_deg
@@ -970,9 +1234,10 @@ def sweep_mlp_configs(
     domain_rand: bool = True,
     quantize_sensors: bool = True,
     use_hw_fric_comp: bool = True,
-    deadzone_rad: float = 0.006,
-    dth_iir_alpha: float = 0.35,
-    theta_ma_weights: Tuple[float, float, float, float] = (0.40, 0.30, 0.20, 0.10),
+    deadzone_rad: float = 0.0,
+    dth_iir_alpha: float = 7872.0 / 65536.0,
+    theta_ma_weights: Tuple[float, float, float, float] = (0.25, 0.25, 0.25, 0.25),
+    use_nn_notch: bool = True,
     init_state_proto: Optional[torch.Tensor] = None,
     targets_proto: Optional[torch.Tensor] = None,
     disturbs_proto: Optional[torch.Tensor] = None,
@@ -1010,6 +1275,7 @@ def sweep_mlp_configs(
         ode_method=ode_method,
         dth_iir_alpha=dth_iir_alpha,
         theta_ma_weights=theta_ma_weights,
+        use_nn_notch=use_nn_notch,
     )
     if init_state_proto is not None:
         proto = torch.as_tensor(init_state_proto, device=env.device, dtype=torch.float32)

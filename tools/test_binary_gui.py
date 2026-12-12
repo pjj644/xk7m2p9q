@@ -22,6 +22,7 @@ if str(ROOT) not in sys.path:
 from tools import board_state_protocol as proto
 from tools import gui_tuner
 from tools import online_nn_tuner
+from tools import hil_closed_loop_trainer
 from tools import test_nn_bench
 from tools import uart_baud_limit_test
 
@@ -493,6 +494,14 @@ class TestOnlineTunerAndBaudSweep(unittest.TestCase):
         m = test_nn_bench.compute_benchmark_metrics(recs, duration_sec=1.0)
         self.assertAlmostEqual(m["bal_duration"], 0.9, places=4)
         self.assertAlmostEqual(m["stiction_lock_pct"], 80.0, places=2)
+
+    def test_hil_closed_loop_trainer_self_test(self) -> None:
+        """Verify Step 4 HIL closed loop trainer 6,041-word chunking, metrics, and loopback."""
+        ok = hil_closed_loop_trainer.run_self_test()
+        self.assertTrue(ok)
+        pkt = hil_closed_loop_trainer.build_chunk_packet(1, 0, 6040, [-128, 32767, -32768])
+        self.assertEqual(len(pkt), 8 + 6 + 1)
+        self.assertEqual(pkt[-1], sum(pkt[2:-1]) & 0xFF)
 
 
 if __name__ == "__main__":

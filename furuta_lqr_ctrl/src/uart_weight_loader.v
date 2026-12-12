@@ -39,7 +39,7 @@ module uart_weight_loader #(
     output reg                    weight_wr_en,
     output reg  [2:0]             weight_wr_layer,
     output reg                    weight_wr_bank,
-    output reg  [9:0]             weight_wr_addr,
+    output reg  [12:0]            weight_wr_addr,
     output reg  signed [15:0]     weight_wr_data,
 
     // Ping-Pong 切换控制
@@ -76,7 +76,7 @@ module uart_weight_loader #(
     // 帧头解析寄存器
     reg        pkt_bank;
     reg [2:0]  pkt_layer;
-    reg [9:0]  pkt_start_addr;
+    reg [12:0] pkt_start_addr;
     reg [5:0]  pkt_word_cnt;       // 0..32 words
     reg [2:0]  hdr_idx;
 
@@ -96,7 +96,7 @@ module uart_weight_loader #(
             timeout_cnt           <= 24'd0;
             pkt_bank              <= 1'b0;
             pkt_layer             <= 3'd0;
-            pkt_start_addr        <= 10'd0;
+            pkt_start_addr        <= 13'd0;
             pkt_word_cnt          <= 6'd0;
             hdr_idx               <= 3'd0;
             byte_in_chunk         <= 6'd0;
@@ -105,7 +105,7 @@ module uart_weight_loader #(
             weight_wr_en          <= 1'b0;
             weight_wr_layer       <= 3'd0;
             weight_wr_bank        <= 1'b0;
-            weight_wr_addr        <= 10'd0;
+            weight_wr_addr        <= 13'd0;
             weight_wr_data        <= 16'sd0;
             cmd_switch_bank       <= 1'b0;
             cmd_target_bank       <= 1'b0;
@@ -168,10 +168,10 @@ module uart_weight_loader #(
                         if (cmd_reg == 8'h10) begin
                             // CMD_WRITE_CHUNK 头部 5 字节: bank[0], layer[1], addr_hi[2], addr_lo[3], words[4]
                             case (hdr_idx)
-                                3'd0: pkt_bank            <= rx_byte[0];
-                                3'd1: pkt_layer           <= rx_byte[2:0];
-                                3'd2: pkt_start_addr[9:8] <= rx_byte[1:0];
-                                3'd3: pkt_start_addr[7:0] <= rx_byte;
+                                3'd0: pkt_bank             <= rx_byte[0];
+                                3'd1: pkt_layer            <= rx_byte[2:0];
+                                3'd2: pkt_start_addr[12:8] <= rx_byte[4:0];
+                                3'd3: pkt_start_addr[7:0]  <= rx_byte;
                                 3'd4: begin
                                     byte_in_chunk <= 6'd0;
                                     if (rx_byte == 8'd0) begin
@@ -248,7 +248,7 @@ module uart_weight_loader #(
                     weight_wr_en    <= 1'b1;
                     weight_wr_layer <= pkt_layer;
                     weight_wr_bank  <= pkt_bank;
-                    weight_wr_addr  <= pkt_start_addr + {4'd0, commit_idx};
+                    weight_wr_addr  <= pkt_start_addr + {7'd0, commit_idx};
                     weight_wr_data  <= chunk_words[commit_idx[4:0]];
 
                     if (commit_idx + 6'd1 >= pkt_word_cnt) begin

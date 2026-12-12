@@ -27,3 +27,7 @@ furuta_lqr_ctrl/.git*/
 .venv/
 transcript
 tools/tuner_config.json
+log/
+scratch/
+doc/
+AGENTS.md

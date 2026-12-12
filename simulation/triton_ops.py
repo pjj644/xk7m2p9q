@@ -30,22 +30,22 @@ TRITON_AVAILABLE = bool(torch.cuda.is_available())
 
 # Physical constants matching FurutaTorchEnv (nn_env.py), wrapped as tl.constexpr for Triton JIT
 _L1 = tl.constexpr(0.152)
-_J1 = tl.constexpr(0.00220)
+_J1 = tl.constexpr(0.00145)
 _l2 = tl.constexpr(0.075)
 _m2 = tl.constexpr(0.090)
-_Jp = tl.constexpr(0.000705)
+_Jp = tl.constexpr(0.000600)
 _b2 = tl.constexpr(0.00015)
 _g = tl.constexpr(9.81)
 _V_MAX = tl.constexpr(12.0)
 _RM = tl.constexpr(4.0)
-_KT = tl.constexpr(0.0916)
-_KB = tl.constexpr(0.0916)
+_KT = tl.constexpr(0.150)
+_KB = tl.constexpr(0.150)
 
-_J0 = tl.constexpr(0.00220 + 0.090 * (0.152 * 0.152))            # 0.00427936
+_J0 = tl.constexpr(0.00145 + 0.090 * (0.152 * 0.152))            # 0.00352936
 _M12_C = tl.constexpr(0.090 * 0.152 * 0.075)                       # 0.001026
 _G_M2_L2 = tl.constexpr(0.090 * 9.81 * 0.075)                      # 0.0662175
-_KM_BASE = tl.constexpr(0.0916 / 4.0)                              # 0.0229
-_BEMF_BASE = tl.constexpr((0.0916 * 0.0916) / 4.0)                 # 0.00209764
+_KM_BASE = tl.constexpr(0.150 / 4.0)                               # 0.0375
+_BEMF_BASE = tl.constexpr((0.150 * 0.150) / 4.0)                   # 0.005625
 
 _ADC_STEP_RAD = tl.constexpr((2.0 * math.pi) / 1024.0)
 _ENC_STEP_RAD = tl.constexpr((2.0 * math.pi) / 1040.0)
@@ -54,6 +54,9 @@ _DTHETA_THRESH_RAD = tl.constexpr(29491.0 / 65536.0)
 _DTHETA_OFFSET_RAD = tl.constexpr(14745.0 / 65536.0)
 _CTRL_Q16_PER_RAD = tl.constexpr(17039.36)
 _Q16_SCALE = tl.constexpr(65536.0)
+_DALPHA_SAT_PHYS = tl.constexpr(229376.0 / 17039.36)
+_NOTCH_B0 = tl.constexpr(1.0 - 2.0 ** -5 + 2.0 ** -8 - 2.0 ** -11)
+_NOTCH_NA1 = tl.constexpr(2.0 - 2.0 ** -4 - 2.0 ** -8 + 2.0 ** -12)
 
 
 # =============================================================================
@@ -371,46 +374,44 @@ class FakeQuantLinearQ88Fn(torch.autograd.Function):
 
 @triton.jit
 def _nonlinear_expert_dev(x0, x1, x2, x3, x4, x5):
-    theta_dz = x0 * (1.0 / 2048.0)
-    dtheta = x1 * (1.0 / 256.0)
-    e_alpha_c = x2 * (1.0 / 1064.96)
-    dalpha = x3 * (1.0 / 266.24)
-    e_alpha_f = x4 * (1.0 / 4259.84)
-    u_prev_v = x5 * (1.0 / 213.333)
+    theta_dz = x0 / 2048.0
+    dtheta = x1 / 256.0
+    e_alpha_c = x2 / 1064.96
+    dalpha = x3 / 266.24
+    e_alpha_f = x4 / 4259.84
+    u_prev_v = x5 / 213.333
 
-    t_ratio = theta_dz * (1.0 / 0.0015)
-    in_th_dz = tl.exp(-(t_ratio * t_ratio))
+    t_in = theta_dz / 0.0028
+    in_th_dz = libdevice.exp(-(t_in * t_in))
     abs_dth = tl.abs(dtheta)
     sgn_dth = tl.where(dtheta > 0.0, 1.0, tl.where(dtheta < 0.0, -1.0, 0.0))
-    dth_quiet = sgn_dth * tl.maximum(abs_dth - 0.14, 0.0)
-    dth_eff = in_th_dz * dth_quiet + (1.0 - in_th_dz) * dtheta
+    dth_quiet = sgn_dth * tl.maximum(abs_dth - 0.052, 0.0)
+    dth_eff = in_th_dz * (0.75 * dth_quiet) + (1.0 - in_th_dz) * dtheta
 
-    v_th_boost = 0.26 * libdevice.tanh(t_ratio)
     v_pole = (
-        60.0 * theta_dz
-        + v_th_boost
-        + 4.50 * dth_eff
-        + 70.0 * (theta_dz * theta_dz * theta_dz)
+        45.0 * theta_dz
+        + 0.05 * libdevice.tanh(theta_dz / 0.0018)
+        + 1.70 * dth_eff
+        + 100.0 * (theta_dz * theta_dz * theta_dz)
     )
 
+    arm_scale = 0.75
     th_2ea = libdevice.tanh(2.0 * e_alpha_c)
-    v_des = -0.90 * th_2ea
-    c_ratio = tl.maximum(tl.abs(e_alpha_f) - 0.015, 0.0) * (1.0 / 0.012)
-    creep_gate = 1.0 - tl.exp(-(c_ratio * c_ratio))
-    v_creep = 0.24 * libdevice.tanh(e_alpha_f * (1.0 / 0.005)) * creep_gate
-    v_arm = 2.50 * (dalpha - v_des) + 0.25 * th_2ea + v_creep
+    v_des = -0.85 * arm_scale * th_2ea
+    c_ratio = tl.maximum(tl.abs(e_alpha_f) - 0.015, 0.0) / 0.012
+    creep_gate = 1.0 - libdevice.exp(-(c_ratio * c_ratio))
+    v_creep = 0.40 * arm_scale * libdevice.tanh(e_alpha_f / 0.005) * creep_gate
+    v_arm = 1.98 * (dalpha - v_des) + 0.32 * th_2ea + v_creep
 
-    af_r = e_alpha_f * (1.0 / 0.018)
-    da_r = dalpha * (1.0 / 0.14)
-    arm_lock_funnel = tl.exp(-(af_r * af_r)) * tl.exp(-(da_r * da_r))
-    pole_safe_gate = tl.exp(-16.0 * (theta_dz * theta_dz))
-    v_active = v_pole + pole_safe_gate * v_arm * (1.0 - 0.94 * arm_lock_funnel)
+    pole_safe_gate = libdevice.exp(-16.0 * (theta_dz * theta_dz))
+    v_active = v_pole + pole_safe_gate * v_arm
 
-    dth_r = dtheta * (1.0 / 0.22)
-    quiet_lock = arm_lock_funnel * in_th_dz * tl.exp(-(dth_r * dth_r))
-    v_damped = v_active * (1.0 - 0.92 * quiet_lock)
-    v_smooth = 0.70 * v_damped + 0.30 * u_prev_v
-    return tl.minimum(tl.maximum(v_smooth * (2560.0 / 12.0), -2560.0), 2560.0)
+    va_r = v_active / 0.28
+    dth_r = dtheta / 0.26
+    da_r = dalpha / 0.16
+    eq_lock_gate = libdevice.exp(-(va_r * va_r)) * libdevice.exp(-(dth_r * dth_r)) * libdevice.exp(-(da_r * da_r))
+    v_damped = v_active * (1.0 - 0.80 * eq_lock_gate)
+    return tl.minimum(tl.maximum(v_damped * (2560.0 / 12.0), -2560.0), 2560.0)
 
 
 @triton.jit
@@ -554,7 +555,7 @@ def _actuator_fwd_dev(
     else:
         pwm_applied = pwm_cmd
 
-    pwm_eff = 0.97 * pwm_applied + 0.03 * pwm_prev
+    pwm_eff = 0.90 * pwm_applied + 0.10 * pwm_prev
     v_motor = tl.div_rn(pwm_eff, 1000.0) * _V_MAX
     v_clamped = tl.minimum(tl.maximum(v_motor, -_V_MAX), _V_MAX)
     v_eff = tl.where(
@@ -620,6 +621,7 @@ def _furuta_step_inplace_kernel(
     dth_iir_ptr,
     fir16_ptr,
     da_iir_ptr,
+    notch_ptr,
     tgt_ptr,
     dist_ptr,
     gain_ptr,
@@ -648,6 +650,7 @@ def _furuta_step_inplace_kernel(
     HAS_DISTURB: tl.constexpr,
     HAS_AUX_OBS: tl.constexpr,
     IS_RK4: tl.constexpr,
+    USE_NN_NOTCH: tl.constexpr,
     BLOCK_B: tl.constexpr,
 ):
     pid = tl.program_id(0)
@@ -727,15 +730,28 @@ def _furuta_step_inplace_kernel(
     # Sensor filtering
     raw_th = th + zbias
     theta_meas = (libdevice.rint(tl.div_rn(raw_th, _ADC_STEP_RAD)) * _ADC_STEP_RAD) if QUANTIZE else raw_th
+    if USE_NN_NOTCH:
+        nx1 = tl.load(notch_ptr + 0 * B + offs, mask=m, other=0.0)
+        nx2 = tl.load(notch_ptr + 1 * B + offs, mask=m, other=0.0)
+        ny1 = tl.load(notch_ptr + 2 * B + offs, mask=m, other=0.0)
+        ny2 = tl.load(notch_ptr + 3 * B + offs, mask=m, other=0.0)
+        theta_flt = ny2 + _NOTCH_B0 * (theta_meas + nx2 - 2.0 * ny2) + _NOTCH_NA1 * (ny1 - nx1)
+        tl.store(notch_ptr + 0 * B + offs, theta_meas, mask=m)
+        tl.store(notch_ptr + 1 * B + offs, nx1, mask=m)
+        tl.store(notch_ptr + 2 * B + offs, theta_flt, mask=m)
+        tl.store(notch_ptr + 3 * B + offs, ny1, mask=m)
+    else:
+        theta_flt = theta_meas
+
     ma_h0 = tl.load(ma4_ptr + ma4_slot_0 * B + offs, mask=m, other=0.0)
     ma_h1 = tl.load(ma4_ptr + ma4_slot_1 * B + offs, mask=m, other=0.0)
     ma_h2 = tl.load(ma4_ptr + ma4_slot_2 * B + offs, mask=m, other=0.0)
-    tl.store(ma4_ptr + ma4_slot_new * B + offs, theta_meas, mask=m)
-    theta_ma4 = ma_w0 * theta_meas + ma_w1 * ma_h0 + ma_w2 * ma_h1 + ma_w3 * ma_h2
+    tl.store(ma4_ptr + ma4_slot_new * B + offs, theta_flt, mask=m)
+    theta_ma4 = ma_w0 * theta_flt + ma_w1 * ma_h0 + ma_w2 * ma_h1 + ma_w3 * ma_h2
 
     theta_old8 = tl.load(fir8_ptr + fir8_slot * B + offs, mask=m, other=0.0)
-    tl.store(fir8_ptr + fir8_slot * B + offs, theta_meas, mask=m)
-    dtheta_raw = (theta_meas - theta_old8) * 125.0
+    tl.store(fir8_ptr + fir8_slot * B + offs, theta_flt, mask=m)
+    dtheta_raw = (theta_flt - theta_old8) * 125.0
     dth_iir_new = dth_iir + dth_iir_alpha * (dtheta_raw - dth_iir)
     tl.store(dth_iir_ptr + offs, dth_iir_new, mask=m)
 
@@ -752,12 +768,15 @@ def _furuta_step_inplace_kernel(
     )
 
     alpha_meas = (libdevice.rint(tl.div_rn(al, _ENC_STEP_RAD)) * _ENC_STEP_RAD) if QUANTIZE else al
-    alpha_old16 = tl.load(fir16_ptr + fir16_slot * B + offs, mask=m, other=0.0)
+    old8_slot = (fir16_slot + 8) & 15
+    alpha_old8 = tl.load(fir16_ptr + old8_slot * B + offs, mask=m, other=0.0)
     tl.store(fir16_ptr + fir16_slot * B + offs, alpha_meas, mask=m)
-    dalpha_raw = (alpha_meas - alpha_old16) * 62.5
-    da_iir_new = da_iir + 0.125 * (dalpha_raw - da_iir)
+    dalpha_raw8 = (alpha_meas - alpha_old8) * 125.0
+    dal_blend_prev = tl.load(last_dal_ptr + offs, mask=m, other=0.0)
+    da_iir_new = da_iir + 0.05 * (dalpha_raw8 - da_iir)
+    enc_clamped = tl.minimum(tl.maximum(da_iir_new, -_DALPHA_SAT_PHYS), _DALPHA_SAT_PHYS)
+    dalpha_blend = 0.75 * dal_blend_prev + 0.25 * enc_clamped
     tl.store(da_iir_ptr + offs, da_iir_new, mask=m)
-    dalpha_blend = 0.25 * dalpha_raw + 0.75 * da_iir_new
 
     tl.store(last_thdz_ptr + offs, theta_dz, mask=m)
     tl.store(last_dth_ptr + offs, dtheta_soft, mask=m)
@@ -872,6 +891,8 @@ def _furuta_step_bptt_fwd_kernel(
     dth_iir_in_ptr,
     fir16_in_ptr,
     da_iir_in_ptr,
+    dalblend_in_ptr,
+    notch_in_ptr,
     tgt_ptr,
     dist_ptr,
     gain_ptr,
@@ -893,6 +914,7 @@ def _furuta_step_bptt_fwd_kernel(
     dthsoft_out_ptr,
     almeas_out_ptr,
     dalblend_out_ptr,
+    notch_out_ptr,
     x_out_ptr,
     pwm_cmd_ptr,
     B,
@@ -902,6 +924,7 @@ def _furuta_step_bptt_fwd_kernel(
     ENABLE_COMP: tl.constexpr,
     QUANTIZE: tl.constexpr,
     HAS_DISTURB: tl.constexpr,
+    USE_NN_NOTCH: tl.constexpr,
     BLOCK_B: tl.constexpr,
 ):
     """Out-of-place Heun 2-substep + sensor filters + Q8.8 preproc forward for autograd BPTT."""
@@ -918,6 +941,7 @@ def _furuta_step_bptt_fwd_kernel(
     pwm_prev = tl.load(pwm_prev_in_ptr + offs, mask=m, other=0.0)
     dth_iir = tl.load(dth_iir_in_ptr + offs, mask=m, other=0.0)
     da_iir = tl.load(da_iir_in_ptr + offs, mask=m, other=0.0)
+    dal_blend_in = tl.load(dalblend_in_ptr + offs, mask=m, other=0.0)
     tgt = tl.load(tgt_ptr + offs, mask=m, other=0.0)
     dist = tl.load(dist_ptr + offs, mask=m, other=0.0) if HAS_DISTURB else 0.0
 
@@ -961,22 +985,38 @@ def _furuta_step_bptt_fwd_kernel(
     # Sensor pipeline (out-of-place shifted history [0] = newest)
     raw_th = th + zbias
     theta_meas = (libdevice.rint(tl.div_rn(raw_th, _ADC_STEP_RAD)) * _ADC_STEP_RAD) if QUANTIZE else raw_th
+    if USE_NN_NOTCH:
+        nx1 = tl.load(notch_in_ptr + 0 * B + offs, mask=m, other=0.0)
+        nx2 = tl.load(notch_in_ptr + 1 * B + offs, mask=m, other=0.0)
+        ny1 = tl.load(notch_in_ptr + 2 * B + offs, mask=m, other=0.0)
+        ny2 = tl.load(notch_in_ptr + 3 * B + offs, mask=m, other=0.0)
+        theta_flt = ny2 + _NOTCH_B0 * (theta_meas + nx2 - 2.0 * ny2) + _NOTCH_NA1 * (ny1 - nx1)
+        tl.store(notch_out_ptr + 0 * B + offs, theta_meas, mask=m)
+        tl.store(notch_out_ptr + 1 * B + offs, nx1, mask=m)
+        tl.store(notch_out_ptr + 2 * B + offs, theta_flt, mask=m)
+        tl.store(notch_out_ptr + 3 * B + offs, ny1, mask=m)
+    else:
+        theta_flt = theta_meas
+        tl.store(notch_out_ptr + 0 * B + offs, 0.0, mask=m)
+        tl.store(notch_out_ptr + 1 * B + offs, 0.0, mask=m)
+        tl.store(notch_out_ptr + 2 * B + offs, 0.0, mask=m)
+        tl.store(notch_out_ptr + 3 * B + offs, 0.0, mask=m)
 
     ma0 = tl.load(ma4_in_ptr + 0 * B + offs, mask=m, other=0.0)
     ma1 = tl.load(ma4_in_ptr + 1 * B + offs, mask=m, other=0.0)
     ma2 = tl.load(ma4_in_ptr + 2 * B + offs, mask=m, other=0.0)
-    tl.store(ma4_out_ptr + 0 * B + offs, theta_meas, mask=m)
+    tl.store(ma4_out_ptr + 0 * B + offs, theta_flt, mask=m)
     tl.store(ma4_out_ptr + 1 * B + offs, ma0, mask=m)
     tl.store(ma4_out_ptr + 2 * B + offs, ma1, mask=m)
     tl.store(ma4_out_ptr + 3 * B + offs, ma2, mask=m)
-    theta_ma4 = ma_w0 * theta_meas + ma_w1 * ma0 + ma_w2 * ma1 + ma_w3 * ma2
+    theta_ma4 = ma_w0 * theta_flt + ma_w1 * ma0 + ma_w2 * ma1 + ma_w3 * ma2
 
-    tl.store(fir8_out_ptr + 0 * B + offs, theta_meas, mask=m)
+    tl.store(fir8_out_ptr + 0 * B + offs, theta_flt, mask=m)
     for k in tl.static_range(0, 7):
         v_f8 = tl.load(fir8_in_ptr + k * B + offs, mask=m, other=0.0)
         tl.store(fir8_out_ptr + (k + 1) * B + offs, v_f8, mask=m)
     theta_old8 = tl.load(fir8_in_ptr + 7 * B + offs, mask=m, other=0.0)
-    dtheta_raw = (theta_meas - theta_old8) * 125.0
+    dtheta_raw = (theta_flt - theta_old8) * 125.0
     dth_iir_new = dth_iir + dth_iir_alpha * (dtheta_raw - dth_iir)
     tl.store(dth_iir_out_ptr + offs, dth_iir_new, mask=m)
 
@@ -997,11 +1037,12 @@ def _furuta_step_bptt_fwd_kernel(
     for k in tl.static_range(0, 15):
         v_f16 = tl.load(fir16_in_ptr + k * B + offs, mask=m, other=0.0)
         tl.store(fir16_out_ptr + (k + 1) * B + offs, v_f16, mask=m)
-    alpha_old16 = tl.load(fir16_in_ptr + 15 * B + offs, mask=m, other=0.0)
-    dalpha_raw = (alpha_meas - alpha_old16) * 62.5
-    da_iir_new = da_iir + 0.125 * (dalpha_raw - da_iir)
+    alpha_old8 = tl.load(fir16_in_ptr + 7 * B + offs, mask=m, other=0.0)
+    dalpha_raw8 = (alpha_meas - alpha_old8) * 125.0
+    da_iir_new = da_iir + 0.05 * (dalpha_raw8 - da_iir)
+    enc_clamped = tl.minimum(tl.maximum(da_iir_new, -_DALPHA_SAT_PHYS), _DALPHA_SAT_PHYS)
+    dalpha_blend = 0.75 * dal_blend_in + 0.25 * enc_clamped
     tl.store(da_iir_out_ptr + offs, da_iir_new, mask=m)
-    dalpha_blend = 0.25 * dalpha_raw + 0.75 * da_iir_new
 
     tl.store(thdz_out_ptr + offs, theta_dz, mask=m)
     tl.store(dthsoft_out_ptr + offs, dtheta_soft, mask=m)
@@ -1026,6 +1067,7 @@ def _furuta_step_bptt_bwd_kernel(
     pwm_prev_in_ptr,
     ma4_out_ptr,
     dth_iir_out_ptr,
+    da_iir_out_ptr,
     dalblend_out_ptr,
     tgt_ptr,
     dist_ptr,
@@ -1047,6 +1089,7 @@ def _furuta_step_bptt_bwd_kernel(
     g_dthsoft_ptr,
     g_almeas_ptr,
     g_dalblend_ptr,
+    g_notch_out_ptr,
     g_x_out_ptr,
     g_pwm_cmd_ptr,
     g_state_in_ptr,
@@ -1057,6 +1100,8 @@ def _furuta_step_bptt_bwd_kernel(
     g_dth_iir_in_ptr,
     g_fir16_in_ptr,
     g_da_iir_in_ptr,
+    g_dalblend_in_ptr,
+    g_notch_in_ptr,
     B,
     deadzone_rad,
     dth_iir_alpha,
@@ -1064,6 +1109,7 @@ def _furuta_step_bptt_bwd_kernel(
     ENABLE_COMP: tl.constexpr,
     QUANTIZE: tl.constexpr,
     HAS_DISTURB: tl.constexpr,
+    USE_NN_NOTCH: tl.constexpr,
     BLOCK_B: tl.constexpr,
 ):
     """Exact VJP backward kernel for FurutaStepFunction (Heun 2-substep + Karnopp + filters + preproc)."""
@@ -1114,7 +1160,7 @@ def _furuta_step_bptt_bwd_kernel(
         pwm_applied = pwm_cmd
         dcomp_dcmd = 1.0
 
-    pwm_eff = 0.97 * pwm_applied + 0.03 * pwm_prev
+    pwm_eff = 0.90 * pwm_applied + 0.10 * pwm_prev
     v_motor = tl.div_rn(pwm_eff, 1000.0) * _V_MAX
     v_clamped = tl.minimum(tl.maximum(v_motor, -_V_MAX), _V_MAX)
     v_eff = tl.where(
@@ -1214,29 +1260,48 @@ def _furuta_step_bptt_bwd_kernel(
     g_almeas = tl.load(g_almeas_ptr + offs, mask=m, other=0.0) + g_ea_dz * dea_mask
 
     # Grad through sensor filters
-    # 1. alpha FIR16 + IIR + blend
-    g_da_iir_out_tot = tl.load(g_da_iir_out_ptr + offs, mask=m, other=0.0) + 0.75 * g_dalblend
-    g_da_iir_in = 0.875 * g_da_iir_out_tot
-    g_da_raw = 0.25 * g_dalblend + 0.125 * g_da_iir_out_tot
-    g_almeas = g_almeas + 62.5 * g_da_raw + tl.load(g_fir16_out_ptr + 0 * B + offs, mask=m, other=0.0)
+    # 1. alpha 8-Tap FIR + 0.05 IIR + ±13.46 sat + 0-Lag 0.25 IIR blend
+    da_iir_out_val = tl.load(da_iir_out_ptr + offs, mask=m, other=0.0)
+    enc_in_range = tl.where((da_iir_out_val >= -_DALPHA_SAT_PHYS) & (da_iir_out_val <= _DALPHA_SAT_PHYS), 1.0, 0.0)
+    g_da_iir_out_tot = tl.load(g_da_iir_out_ptr + offs, mask=m, other=0.0) + 0.25 * g_dalblend * enc_in_range
+    g_dalblend_in = 0.75 * g_dalblend
+    g_da_iir_in = 0.95 * g_da_iir_out_tot
+    g_da_raw8 = 0.05 * g_da_iir_out_tot
+    g_almeas = g_almeas + 125.0 * g_da_raw8 + tl.load(g_fir16_out_ptr + 0 * B + offs, mask=m, other=0.0)
     for k in tl.static_range(0, 15):
         gf16 = tl.load(g_fir16_out_ptr + (k + 1) * B + offs, mask=m, other=0.0)
+        if k == 7:
+            gf16 = gf16 - 125.0 * g_da_raw8
         tl.store(g_fir16_in_ptr + k * B + offs, gf16, mask=m)
-    tl.store(g_fir16_in_ptr + 15 * B + offs, -62.5 * g_da_raw, mask=m)
+    tl.store(g_fir16_in_ptr + 15 * B + offs, 0.0, mask=m)
     tl.store(g_da_iir_in_ptr + offs, g_da_iir_in, mask=m)
+    tl.store(g_dalblend_in_ptr + offs, g_dalblend_in, mask=m)
 
-    # 2. theta MA4 + FIR8 + IIR + soft + deadzone
+    # 2. theta Notch + MA4 + FIR8 + IIR + soft + deadzone
     g_theta_ma4 = g_thdz * tl.where((theta_ma4 > _THETA_DZ_RAD) | (theta_ma4 < -_THETA_DZ_RAD), 1.0, 0.0)
     g_dth_iir_out_tot = tl.load(g_dth_iir_out_ptr + offs, mask=m, other=0.0) + g_dthsoft * tl.where(tl.abs(dth_iir_out) <= _DTHETA_THRESH_RAD, 0.5, 1.0)
     g_dth_iir_in = (1.0 - dth_iir_alpha) * g_dth_iir_out_tot
     g_dtheta_raw = dth_iir_alpha * g_dth_iir_out_tot
 
-    g_thmeas = (
+    g_theta_flt = (
         ma_w0 * g_theta_ma4
         + 125.0 * g_dtheta_raw
         + tl.load(g_ma4_out_ptr + 0 * B + offs, mask=m, other=0.0)
         + tl.load(g_fir8_out_ptr + 0 * B + offs, mask=m, other=0.0)
     )
+    if USE_NN_NOTCH:
+        g_y_tot = g_theta_flt + tl.load(g_notch_out_ptr + 2 * B + offs, mask=m, other=0.0)
+        g_thmeas = tl.load(g_notch_out_ptr + 0 * B + offs, mask=m, other=0.0) + _NOTCH_B0 * g_y_tot
+        tl.store(g_notch_in_ptr + 0 * B + offs, tl.load(g_notch_out_ptr + 1 * B + offs, mask=m, other=0.0) - _NOTCH_NA1 * g_y_tot, mask=m)
+        tl.store(g_notch_in_ptr + 1 * B + offs, _NOTCH_B0 * g_y_tot, mask=m)
+        tl.store(g_notch_in_ptr + 2 * B + offs, tl.load(g_notch_out_ptr + 3 * B + offs, mask=m, other=0.0) + _NOTCH_NA1 * g_y_tot, mask=m)
+        tl.store(g_notch_in_ptr + 3 * B + offs, (1.0 - 2.0 * _NOTCH_B0) * g_y_tot, mask=m)
+    else:
+        g_thmeas = g_theta_flt
+        tl.store(g_notch_in_ptr + 0 * B + offs, 0.0, mask=m)
+        tl.store(g_notch_in_ptr + 1 * B + offs, 0.0, mask=m)
+        tl.store(g_notch_in_ptr + 2 * B + offs, 0.0, mask=m)
+        tl.store(g_notch_in_ptr + 3 * B + offs, 0.0, mask=m)
     tl.store(g_ma4_in_ptr + 0 * B + offs, ma_w1 * g_theta_ma4 + tl.load(g_ma4_out_ptr + 1 * B + offs, mask=m, other=0.0), mask=m)
     tl.store(g_ma4_in_ptr + 1 * B + offs, ma_w2 * g_theta_ma4 + tl.load(g_ma4_out_ptr + 2 * B + offs, mask=m, other=0.0), mask=m)
     tl.store(g_ma4_in_ptr + 2 * B + offs, ma_w3 * g_theta_ma4 + tl.load(g_ma4_out_ptr + 3 * B + offs, mask=m, other=0.0), mask=m)
@@ -1308,8 +1373,8 @@ def _furuta_step_bptt_bwd_kernel(
     g_veff_tot = g_v_s1b + g_v_s1a + g_v_s0b + g_v_s0a
     g_vmotor = g_veff_tot * dv_eff_dv_motor
     g_pwmeff = g_vmotor * (_V_MAX * 0.001)
-    g_pwmapplied = 0.97 * g_pwmeff + tl.load(g_pwm_prev_out_ptr + offs, mask=m, other=0.0)
-    g_pwmprev_in = 0.03 * g_pwmeff
+    g_pwmapplied = 0.90 * g_pwmeff + tl.load(g_pwm_prev_out_ptr + offs, mask=m, other=0.0)
+    g_pwmprev_in = 0.10 * g_pwmeff
     g_pwmcmd = tl.load(g_pwm_cmd_ptr + offs, mask=m, other=0.0) + g_pwmapplied * dcomp_dcmd
     g_u_q88 = (g_uprev_out + g_pwmcmd * dpwm_du_int) * du_clamp
 
@@ -1331,6 +1396,8 @@ class FurutaStepFunction(torch.autograd.Function):
         dth_iir_in: torch.Tensor,
         fir16_in: torch.Tensor,
         da_iir_in: torch.Tensor,
+        dalblend_in: torch.Tensor,
+        notch_in: torch.Tensor,
         tgt: torch.Tensor,
         dist: Optional[torch.Tensor],
         gain: torch.Tensor,
@@ -1345,6 +1412,7 @@ class FurutaStepFunction(torch.autograd.Function):
         ma_weights: Tuple[float, float, float, float],
         enable_comp: bool,
         quantize: bool,
+        use_nn_notch: bool,
     ):
         B = state_in.shape[0]
         dev = state_in.device
@@ -1361,6 +1429,7 @@ class FurutaStepFunction(torch.autograd.Function):
         dthsoft_out = torch.empty(B, device=dev, dtype=torch.float32)
         almeas_out = torch.empty(B, device=dev, dtype=torch.float32)
         dalblend_out = torch.empty(B, device=dev, dtype=torch.float32)
+        notch_out = torch.empty_like(notch_in)
         x_out = torch.empty((B, 6), device=dev, dtype=torch.float32)
         pwm_cmd = torch.empty(B, device=dev, dtype=torch.float32)
 
@@ -1371,15 +1440,16 @@ class FurutaStepFunction(torch.autograd.Function):
         grid = ((B + BLOCK_B - 1) // BLOCK_B,)
         _furuta_step_bptt_fwd_kernel[grid](
             state_in, u_q88, pwm_prev_in,
-            ma4_in, fir8_in, dth_iir_in, fir16_in, da_iir_in,
+            ma4_in, fir8_in, dth_iir_in, fir16_in, da_iir_in, dalblend_in, notch_in,
             tgt, dist_t, gain, b1, tcp, tcn, vdp, vdn, zbias,
             state_out, u_prev_out, pwm_prev_out,
             ma4_out, fir8_out, dth_iir_out, fir16_out, da_iir_out,
-            thdz_out, dthsoft_out, almeas_out, dalblend_out,
+            thdz_out, dthsoft_out, almeas_out, dalblend_out, notch_out,
             x_out, pwm_cmd,
             B, float(deadzone_rad), float(dth_iir_alpha),
             float(ma_weights[0]), float(ma_weights[1]), float(ma_weights[2]), float(ma_weights[3]),
-            ENABLE_COMP=enable_comp, QUANTIZE=quantize, HAS_DISTURB=has_dist, BLOCK_B=BLOCK_B,
+            ENABLE_COMP=enable_comp, QUANTIZE=quantize, HAS_DISTURB=has_dist,
+            USE_NN_NOTCH=bool(use_nn_notch), BLOCK_B=BLOCK_B,
         )
 
         ctx.deadzone_rad = float(deadzone_rad)
@@ -1388,14 +1458,15 @@ class FurutaStepFunction(torch.autograd.Function):
         ctx.enable_comp = enable_comp
         ctx.quantize = quantize
         ctx.has_dist = has_dist
+        ctx.use_nn_notch = bool(use_nn_notch)
         ctx.save_for_backward(
-            state_in, u_q88, pwm_prev_in, ma4_out, dth_iir_out, dalblend_out,
+            state_in, u_q88, pwm_prev_in, ma4_out, dth_iir_out, da_iir_out, dalblend_out,
             tgt, dist_t, gain, b1, tcp, tcn, vdp, vdn,
         )
         return (
             state_out, u_prev_out, pwm_prev_out,
             ma4_out, fir8_out, dth_iir_out, fir16_out, da_iir_out,
-            thdz_out, dthsoft_out, almeas_out, dalblend_out,
+            thdz_out, dthsoft_out, almeas_out, dalblend_out, notch_out,
             x_out, pwm_cmd,
         )
 
@@ -1404,11 +1475,11 @@ class FurutaStepFunction(torch.autograd.Function):
         ctx,
         g_state_out, g_uprev_out, g_pwm_prev_out,
         g_ma4_out, g_fir8_out, g_dth_iir_out, g_fir16_out, g_da_iir_out,
-        g_thdz, g_dthsoft, g_almeas, g_dalblend,
+        g_thdz, g_dthsoft, g_almeas, g_dalblend, g_notch_out,
         g_x_out, g_pwm_cmd,
     ):
         (
-            state_in, u_q88, pwm_prev_in, ma4_out, dth_iir_out, dalblend_out,
+            state_in, u_q88, pwm_prev_in, ma4_out, dth_iir_out, da_iir_out, dalblend_out,
             tgt, dist_t, gain, b1, tcp, tcn, vdp, vdn,
         ) = ctx.saved_tensors
         B = state_in.shape[0]
@@ -1430,6 +1501,7 @@ class FurutaStepFunction(torch.autograd.Function):
         g_dthsoft_c = g_dthsoft.contiguous() if g_dthsoft is not None else zeros_b
         g_almeas_c = g_almeas.contiguous() if g_almeas is not None else zeros_b
         g_dalblend_c = g_dalblend.contiguous() if g_dalblend is not None else zeros_b
+        g_notch_c = g_notch_out.contiguous() if g_notch_out is not None else torch.zeros((4, B), device=dev, dtype=torch.float32)
         g_x_c = g_x_out.contiguous() if g_x_out is not None else torch.zeros((B, 6), device=dev, dtype=torch.float32)
         g_pwmcmd_c = g_pwm_cmd.contiguous() if g_pwm_cmd is not None else zeros_b
 
@@ -1440,28 +1512,31 @@ class FurutaStepFunction(torch.autograd.Function):
         g_fir8_in = torch.empty((8, B), device=dev, dtype=torch.float32)
         g_dth_iir_in = torch.empty_like(dth_iir_out)
         g_fir16_in = torch.empty((16, B), device=dev, dtype=torch.float32)
-        g_da_iir_in = torch.empty_like(dalblend_out)
+        g_da_iir_in = torch.empty_like(da_iir_out)
+        g_dalblend_in = torch.empty_like(dalblend_out)
+        g_notch_in = torch.empty((4, B), device=dev, dtype=torch.float32)
 
         BLOCK_B = 64
         grid = ((B + BLOCK_B - 1) // BLOCK_B,)
         _furuta_step_bptt_bwd_kernel[grid](
-            state_in, u_q88, pwm_prev_in, ma4_out, dth_iir_out, dalblend_out,
+            state_in, u_q88, pwm_prev_in, ma4_out, dth_iir_out, da_iir_out, dalblend_out,
             tgt, dist_t, gain, b1, tcp, tcn, vdp, vdn,
             g_state_out_c, g_uprev_c, g_pp_c,
             g_ma4_c, g_fir8_c, g_dthiir_c, g_fir16_c, g_daiir_c,
-            g_thdz_c, g_dthsoft_c, g_almeas_c, g_dalblend_c, g_x_c, g_pwmcmd_c,
+            g_thdz_c, g_dthsoft_c, g_almeas_c, g_dalblend_c, g_notch_c, g_x_c, g_pwmcmd_c,
             g_state_in, g_u_q88, g_pwm_prev_in,
-            g_ma4_in, g_fir8_in, g_dth_iir_in, g_fir16_in, g_da_iir_in,
+            g_ma4_in, g_fir8_in, g_dth_iir_in, g_fir16_in, g_da_iir_in, g_dalblend_in, g_notch_in,
             B, ctx.deadzone_rad, ctx.dth_iir_alpha,
             float(ctx.ma_weights[0]), float(ctx.ma_weights[1]), float(ctx.ma_weights[2]), float(ctx.ma_weights[3]),
-            ENABLE_COMP=ctx.enable_comp, QUANTIZE=ctx.quantize, HAS_DISTURB=ctx.has_dist, BLOCK_B=BLOCK_B,
+            ENABLE_COMP=ctx.enable_comp, QUANTIZE=ctx.quantize, HAS_DISTURB=ctx.has_dist,
+            USE_NN_NOTCH=ctx.use_nn_notch, BLOCK_B=BLOCK_B,
         )
 
         return (
             g_state_in, g_u_q88, g_pwm_prev_in,
-            g_ma4_in, g_fir8_in, g_dth_iir_in, g_fir16_in, g_da_iir_in,
+            g_ma4_in, g_fir8_in, g_dth_iir_in, g_fir16_in, g_da_iir_in, g_dalblend_in, g_notch_in,
             None, None, None, None, None, None, None, None, None,
-            None, None, None, None, None,
+            None, None, None, None, None, None,
         )
 
 
@@ -1500,26 +1575,29 @@ def _bptt_step_loss_fwd_kernel(
     ea = al - tgt
     z1 = ea + lam * th
     z2 = da + lam * dth
-    v_des_flat = -0.90 * libdevice.tanh(2.0 * z1)
+    v_des_flat = -0.64 * libdevice.tanh(1.8 * z1)
 
-    th_excess = tl.maximum(tl.abs(th) - 0.16, 0.0)
+    th_excess = tl.maximum(tl.abs(th) - 0.14, 0.0)
     loss_manifold = (
-        6.0 * (th * th)
-        + 2.0 * ((z2 - v_des_flat) * (z2 - v_des_flat))
+        6.5 * (th * th)
+        + 2.4 * ((z2 - v_des_flat) * (z2 - v_des_flat))
         + 1.5 * (z1 * z1)
-        + 200.0 * (th_excess * th_excess)
+        + 220.0 * (th_excess * th_excess)
     )
 
-    arm_gate = tl.exp(-(ea * (1.0 / 0.022)) * (ea * (1.0 / 0.022)) - (da * (1.0 / 0.12)) * (da * (1.0 / 0.12)))
-    pole_gate = tl.exp(-(th * (1.0 / 0.0055)) * (th * (1.0 / 0.0055)) - (dth * (1.0 / 0.14)) * (dth * (1.0 / 0.14)))
-    dock_gate_4d = arm_gate * pole_gate
+    u_exp_pwm = uexp * (1000.0 / 2560.0)
+    arm_gate = tl.exp(-(ea * (1.0 / 0.14)) * (ea * (1.0 / 0.14)) - (da * (1.0 / 0.14)) * (da * (1.0 / 0.14)))
+    pole_gate = tl.exp(-(th * (1.0 / 0.024)) * (th * (1.0 / 0.024)) - (dth * (1.0 / 0.24)) * (dth * (1.0 / 0.24)))
+    net_torque_gate = tl.exp(-(u_exp_pwm * (1.0 / 24.0)) * (u_exp_pwm * (1.0 / 24.0)))
+    dock_gate_4d = arm_gate * pole_gate * net_torque_gate
 
     u_pwm = u * (1000.0 / 2560.0)
-    abs_u_sm = tl.sqrt(u_pwm * u_pwm + 1.0)
-    prob_violate = tl.sigmoid((abs_u_sm - 13.0) * (1.0 / 1.2))
-    loss_lock = dock_gate_4d * lock_w * prob_violate
+    abs_u_sm = tl.sqrt(u_pwm * u_pwm + 0.5)
+    prob_violate = tl.sigmoid((abs_u_sm - 12.0) * (1.0 / 1.2))
+    excess_pwm = tl.maximum(abs_u_sm - 12.0, 0.0) * 0.1
+    loss_lock = dock_gate_4d * lock_w * (prob_violate + 0.35 * (excess_pwm * excess_pwm))
 
-    w_dag_eff = w_dagger * (1.0 - 0.65 * dock_gate_4d)
+    w_dag_eff = w_dagger * (1.0 - 0.72 * dock_gate_4d)
     du_exp = (u - uexp) * (1.0 / 256.0)
     du_sm = (u - uprev) * (1.0 / 256.0)
     loss_dagger = w_dag_eff * (du_exp * du_exp)
@@ -1564,35 +1642,39 @@ def _bptt_step_loss_bwd_kernel(
     ea = al - tgt
     z1 = ea + lam * th
     z2 = da + lam * dth
-    v_des_flat = -0.90 * libdevice.tanh(2.0 * z1)
+    v_des_flat = -0.64 * libdevice.tanh(1.8 * z1)
 
     # Note: v_des_flat is detached in compute_bptt_step_loss!
     gz1 = 3.0 * z1
-    gz2 = 4.0 * (z2 - v_des_flat)
+    gz2 = 4.8 * (z2 - v_des_flat)
     abs_th = tl.abs(th)
     sgn_th = tl.where(th > 0.0, 1.0, tl.where(th < 0.0, -1.0, 0.0))
-    th_excess = tl.maximum(abs_th - 0.16, 0.0)
+    th_excess = tl.maximum(abs_th - 0.14, 0.0)
 
     g_al = gz1
     g_da = gz2
-    g_th = 12.0 * th + lam * gz1 + 400.0 * th_excess * sgn_th
+    g_th = 13.0 * th + lam * gz1 + 440.0 * th_excess * sgn_th
     g_dth = lam * gz2
 
-    arm_gate = tl.exp(-(ea * (1.0 / 0.022)) * (ea * (1.0 / 0.022)) - (da * (1.0 / 0.12)) * (da * (1.0 / 0.12)))
-    pole_gate = tl.exp(-(th * (1.0 / 0.0055)) * (th * (1.0 / 0.0055)) - (dth * (1.0 / 0.14)) * (dth * (1.0 / 0.14)))
-    dock_gate_4d = (arm_gate * pole_gate)  # detached
+    u_exp_pwm = uexp * (1000.0 / 2560.0)
+    arm_gate = tl.exp(-(ea * (1.0 / 0.14)) * (ea * (1.0 / 0.14)) - (da * (1.0 / 0.14)) * (da * (1.0 / 0.14)))
+    pole_gate = tl.exp(-(th * (1.0 / 0.024)) * (th * (1.0 / 0.024)) - (dth * (1.0 / 0.24)) * (dth * (1.0 / 0.24)))
+    net_torque_gate = tl.exp(-(u_exp_pwm * (1.0 / 24.0)) * (u_exp_pwm * (1.0 / 24.0)))
+    dock_gate_4d = (arm_gate * pole_gate * net_torque_gate)  # detached
 
     u_pwm = u * (1000.0 / 2560.0)
-    abs_u_sm = tl.sqrt(u_pwm * u_pwm + 1.0)
-    sig = tl.sigmoid((abs_u_sm - 13.0) * (1.0 / 1.2))
-    dsig_du = dock_gate_4d * lock_w * sig * (1.0 - sig) * (1.0 / 1.2) * (u_pwm / abs_u_sm) * (1000.0 / 2560.0)
+    abs_u_sm = tl.sqrt(u_pwm * u_pwm + 0.5)
+    sig = tl.sigmoid((abs_u_sm - 12.0) * (1.0 / 1.2))
+    excess_pos = tl.maximum(abs_u_sm - 12.0, 0.0)
+    dlock_dabs = sig * (1.0 - sig) * (1.0 / 1.2) + 0.007 * excess_pos
+    dlock_du = dock_gate_4d * lock_w * dlock_dabs * (u_pwm / abs_u_sm) * (1000.0 / 2560.0)
 
     inv256_sq = 1.0 / 65536.0
-    w_dag_eff = w_dagger * (1.0 - 0.65 * dock_gate_4d)
+    w_dag_eff = w_dagger * (1.0 - 0.72 * dock_gate_4d)
     g_dag_u = 2.0 * w_dag_eff * (u - uexp) * inv256_sq
     g_sm_u = 2.0 * smooth_w * (u - uprev) * inv256_sq
 
-    g_u = dsig_du + g_dag_u + g_sm_u
+    g_u = dlock_du + g_dag_u + g_sm_u
     g_uprev = -g_sm_u
 
     tl.store(g_state_ptr + offs * 4 + 0, g_al * g_out, mask=m)
@@ -1665,6 +1747,7 @@ def _rollout_mlp_q88_kernel(
     init_fir16_ptr,
     init_da_iir_ptr,
     init_dal_blend_ptr,
+    init_notch_ptr,
     gain_ptr,
     b1p_ptr,
     tcp_ptr,
@@ -1674,6 +1757,7 @@ def _rollout_mlp_q88_kernel(
     zbias_ptr,
     targets_ptr,
     disturbs_ptr,
+    th_noise_ptr,
     w1_ptr,
     b1_ptr,
     w2_ptr,
@@ -1697,6 +1781,8 @@ def _rollout_mlp_q88_kernel(
     QUANTIZE: tl.constexpr,
     HAS_TARGETS: tl.constexpr,
     HAS_DISTURB: tl.constexpr,
+    HAS_TH_NOISE: tl.constexpr,
+    USE_NN_NOTCH: tl.constexpr,
     HAS_X_SCALE: tl.constexpr,
     HAS_OUT_SCALE: tl.constexpr,
     REC_DEG_PWM: tl.constexpr,
@@ -1734,6 +1820,10 @@ def _rollout_mlp_q88_kernel(
     dth_iir = tl.load(init_dth_iir_ptr + pid)
     da_iir = tl.load(init_da_iir_ptr + pid)
     dalpha_blend = tl.load(init_dal_blend_ptr + pid)
+    nx1 = tl.load(init_notch_ptr + 0 * B + pid)
+    nx2 = tl.load(init_notch_ptr + 1 * B + pid)
+    ny1 = tl.load(init_notch_ptr + 2 * B + pid)
+    ny2 = tl.load(init_notch_ptr + 3 * B + pid)
 
     gain = tl.load(gain_ptr + pid)
     b1_p = tl.load(b1p_ptr + pid)
@@ -1882,14 +1972,22 @@ def _rollout_mlp_q88_kernel(
         pwm_prev = pwm_applied
 
         # Sensor update
-        raw_th = th + zbias
+        th_noise_t = tl.load(th_noise_ptr + step * B + pid) if HAS_TH_NOISE else 0.0
+        raw_th = th + zbias + th_noise_t
         theta_meas = (libdevice.rint(tl.div_rn(raw_th, _ADC_STEP_RAD)) * _ADC_STEP_RAD) if QUANTIZE else raw_th
-        m3 = m2; m2 = m1; m1 = m0; m0 = theta_meas
+        if USE_NN_NOTCH:
+            theta_flt = ny2 + _NOTCH_B0 * (theta_meas + nx2 - 2.0 * ny2) + _NOTCH_NA1 * (ny1 - nx1)
+            nx2 = nx1; nx1 = theta_meas
+            ny2 = ny1; ny1 = theta_flt
+        else:
+            theta_flt = theta_meas
+
+        m3 = m2; m2 = m1; m1 = m0; m0 = theta_flt
         theta_ma4 = ma_w0 * m0 + ma_w1 * m1 + ma_w2 * m2 + ma_w3 * m3
 
         theta_old8 = t7
-        t7 = t6; t6 = t5; t5 = t4; t4 = t3; t3 = t2; t2 = t1; t1 = t0; t0 = theta_meas
-        dtheta_raw = (theta_meas - theta_old8) * 125.0
+        t7 = t6; t6 = t5; t5 = t4; t4 = t3; t3 = t2; t2 = t1; t1 = t0; t0 = theta_flt
+        dtheta_raw = (theta_flt - theta_old8) * 125.0
         dth_iir = dth_iir + dth_iir_alpha * (dtheta_raw - dth_iir)
 
         theta_dz = tl.where(
@@ -1902,12 +2000,13 @@ def _rollout_mlp_q88_kernel(
         )
 
         alpha_meas = (libdevice.rint(tl.div_rn(al, _ENC_STEP_RAD)) * _ENC_STEP_RAD) if QUANTIZE else al
-        alpha_old16 = a15
+        alpha_old8 = a7
         a15 = a14; a14 = a13; a13 = a12; a12 = a11; a11 = a10; a10 = a9; a9 = a8
         a8 = a7; a7 = a6; a6 = a5; a5 = a4; a4 = a3; a3 = a2; a2 = a1; a1 = a0; a0 = alpha_meas
-        dalpha_raw = (alpha_meas - alpha_old16) * 62.5
-        da_iir = da_iir + 0.125 * (dalpha_raw - da_iir)
-        dalpha_blend = 0.25 * dalpha_raw + 0.75 * da_iir
+        dalpha_raw8 = (alpha_meas - alpha_old8) * 125.0
+        da_iir = da_iir + 0.05 * (dalpha_raw8 - da_iir)
+        enc_clamped = tl.minimum(tl.maximum(da_iir, -_DALPHA_SAT_PHYS), _DALPHA_SAT_PHYS)
+        dalpha_blend = 0.75 * dalpha_blend + 0.25 * enc_clamped
 
         if REC_DEG_PWM:
             rec_idx = step * B + pid
@@ -1932,6 +2031,7 @@ def _rollout_expert_q88_kernel(
     init_fir16_ptr,
     init_da_iir_ptr,
     init_dal_blend_ptr,
+    init_notch_ptr,
     gain_ptr,
     b1p_ptr,
     tcp_ptr,
@@ -1942,6 +2042,7 @@ def _rollout_expert_q88_kernel(
     targets_ptr,
     disturbs_ptr,
     noise_ptr,
+    th_noise_ptr,
     th_rec_ptr,
     al_rec_ptr,
     pwm_rec_ptr,
@@ -1959,6 +2060,8 @@ def _rollout_expert_q88_kernel(
     HAS_TARGETS: tl.constexpr,
     HAS_DISTURB: tl.constexpr,
     HAS_NOISE: tl.constexpr,
+    HAS_TH_NOISE: tl.constexpr,
+    USE_NN_NOTCH: tl.constexpr,
     REC_DEG_PWM: tl.constexpr,
     REC_STATES_XS_YS: tl.constexpr,
     IS_RK4: tl.constexpr,
@@ -1978,6 +2081,10 @@ def _rollout_expert_q88_kernel(
     dth_iir = tl.load(init_dth_iir_ptr + offs, mask=m, other=0.0)
     da_iir = tl.load(init_da_iir_ptr + offs, mask=m, other=0.0)
     dalpha_blend = tl.load(init_dal_blend_ptr + offs, mask=m, other=0.0)
+    nx1 = tl.load(init_notch_ptr + 0 * B + offs, mask=m, other=0.0)
+    nx2 = tl.load(init_notch_ptr + 1 * B + offs, mask=m, other=0.0)
+    ny1 = tl.load(init_notch_ptr + 2 * B + offs, mask=m, other=0.0)
+    ny2 = tl.load(init_notch_ptr + 3 * B + offs, mask=m, other=0.0)
 
     gain = tl.load(gain_ptr + offs, mask=m, other=1.0)
     b1_p = tl.load(b1p_ptr + offs, mask=m, other=0.0025)
@@ -2103,14 +2210,22 @@ def _rollout_expert_q88_kernel(
         u_prev_q88 = u_int
         pwm_prev = pwm_applied
 
-        raw_th = th + zbias
+        th_noise_t = tl.load(th_noise_ptr + step * B + offs, mask=m, other=0.0) if HAS_TH_NOISE else 0.0
+        raw_th = th + zbias + th_noise_t
         theta_meas = (libdevice.rint(tl.div_rn(raw_th, _ADC_STEP_RAD)) * _ADC_STEP_RAD) if QUANTIZE else raw_th
-        m3 = m2; m2 = m1; m1 = m0; m0 = theta_meas
+        if USE_NN_NOTCH:
+            theta_flt = ny2 + _NOTCH_B0 * (theta_meas + nx2 - 2.0 * ny2) + _NOTCH_NA1 * (ny1 - nx1)
+            nx2 = nx1; nx1 = theta_meas
+            ny2 = ny1; ny1 = theta_flt
+        else:
+            theta_flt = theta_meas
+
+        m3 = m2; m2 = m1; m1 = m0; m0 = theta_flt
         theta_ma4 = ma_w0 * m0 + ma_w1 * m1 + ma_w2 * m2 + ma_w3 * m3
 
         theta_old8 = t7
-        t7 = t6; t6 = t5; t5 = t4; t4 = t3; t3 = t2; t2 = t1; t1 = t0; t0 = theta_meas
-        dtheta_raw = (theta_meas - theta_old8) * 125.0
+        t7 = t6; t6 = t5; t5 = t4; t4 = t3; t3 = t2; t2 = t1; t1 = t0; t0 = theta_flt
+        dtheta_raw = (theta_flt - theta_old8) * 125.0
         dth_iir = dth_iir + dth_iir_alpha * (dtheta_raw - dth_iir)
 
         theta_dz = tl.where(
@@ -2123,12 +2238,13 @@ def _rollout_expert_q88_kernel(
         )
 
         alpha_meas = (libdevice.rint(tl.div_rn(al, _ENC_STEP_RAD)) * _ENC_STEP_RAD) if QUANTIZE else al
-        alpha_old16 = a15
+        alpha_old8 = a7
         a15 = a14; a14 = a13; a13 = a12; a12 = a11; a11 = a10; a10 = a9; a9 = a8
         a8 = a7; a7 = a6; a6 = a5; a5 = a4; a4 = a3; a3 = a2; a2 = a1; a1 = a0; a0 = alpha_meas
-        dalpha_raw = (alpha_meas - alpha_old16) * 62.5
-        da_iir = da_iir + 0.125 * (dalpha_raw - da_iir)
-        dalpha_blend = 0.25 * dalpha_raw + 0.75 * da_iir
+        dalpha_raw8 = (alpha_meas - alpha_old8) * 125.0
+        da_iir = da_iir + 0.05 * (dalpha_raw8 - da_iir)
+        enc_clamped = tl.minimum(tl.maximum(da_iir, -_DALPHA_SAT_PHYS), _DALPHA_SAT_PHYS)
+        dalpha_blend = 0.75 * dalpha_blend + 0.25 * enc_clamped
 
         if REC_DEG_PWM:
             rec_idx = step * B + offs
@@ -2202,6 +2318,8 @@ def triton_furuta_step_inplace(
     quantize: bool,
     is_rk4: bool,
     aux_obs: Optional[torch.Tensor] = None,
+    notch_buf: Optional[torch.Tensor] = None,
+    use_nn_notch: bool = True,
 ) -> Tuple[int, int, int]:
     """Zero-allocation in-place 1ms step for inference/rollout on GPU. Returns updated ring ptrs."""
     B = state.shape[0]
@@ -2216,11 +2334,12 @@ def triton_furuta_step_inplace(
     dist_t = dist if has_dist else u_q88
     has_aux = aux_obs is not None
     aux_t = aux_obs if has_aux else u_q88
+    notch_t = notch_buf if notch_buf is not None else torch.zeros((4, B), device=state.device, dtype=torch.float32)
     BLOCK_B = 64
     grid = ((B + BLOCK_B - 1) // BLOCK_B,)
     _furuta_step_inplace_kernel[grid](
         state, u_q88, u_prev, pwm_prev,
-        ma4_buf, fir8_buf, dth_iir, fir16_buf, da_iir,
+        ma4_buf, fir8_buf, dth_iir, fir16_buf, da_iir, notch_t,
         tgt, dist_t, gain, b1, tcp, tcn, vdp, vdn, zbias,
         last_thdz, last_dth, last_al, last_dal,
         x_out, pwm_cmd, aux_t,
@@ -2229,7 +2348,7 @@ def triton_furuta_step_inplace(
         float(deadzone_rad), float(dth_iir_alpha),
         float(ma_weights[0]), float(ma_weights[1]), float(ma_weights[2]), float(ma_weights[3]),
         ENABLE_COMP=enable_comp, QUANTIZE=quantize, HAS_DISTURB=has_dist,
-        HAS_AUX_OBS=has_aux, IS_RK4=is_rk4, BLOCK_B=BLOCK_B,
+        HAS_AUX_OBS=has_aux, IS_RK4=is_rk4, USE_NN_NOTCH=bool(use_nn_notch), BLOCK_B=BLOCK_B,
     )
     return ma4_new, fir8_new, fir16_new
 
@@ -2282,12 +2401,20 @@ def triton_furuta_step_bptt(
     ma_weights: Tuple[float, float, float, float],
     enable_comp: bool,
     quantize: bool,
+    dalblend_in: Optional[torch.Tensor] = None,
+    notch_in: Optional[torch.Tensor] = None,
+    use_nn_notch: bool = True,
 ):
+    if dalblend_in is None:
+        sat = 229376.0 / 17039.36
+        dalblend_in = torch.clamp(da_iir, -sat, sat)
+    if notch_in is None:
+        notch_in = torch.zeros((4, state.shape[0]), device=state.device, dtype=torch.float32)
     return FurutaStepFunction.apply(
         state, u_q88, pwm_prev,
-        ma4_buf, fir8_buf, dth_iir, fir16_buf, da_iir,
+        ma4_buf, fir8_buf, dth_iir, fir16_buf, da_iir, dalblend_in, notch_in,
         tgt, dist, gain, b1, tcp, tcn, vdp, vdn, zbias,
-        deadzone_rad, dth_iir_alpha, ma_weights, enable_comp, quantize,
+        deadzone_rad, dth_iir_alpha, ma_weights, enable_comp, quantize, bool(use_nn_notch),
     )
 
 
@@ -2344,19 +2471,34 @@ def triton_rollout_mlp_q88(
     out_scale: Optional[torch.Tensor] = None,
     record_deg_pwm: bool = True,
     record_states_xs: bool = False,
+    theta_noise: Optional[torch.Tensor] = None,
 ) -> dict:
     """Single-launch closed-loop rollout using packed Q8.8 MLP weights."""
     B = env.batch_size
     dev = env.device
     T = int(steps)
     ma4_seq, fir8_seq, fir16_seq = _prepare_rollout_init_buffers(env)
-    dth_iir_alpha = float(getattr(env, "dth_iir_alpha", 0.35))
-    ma_w = getattr(env, "theta_ma_weights", (0.40, 0.30, 0.20, 0.10))
+    dth_iir_alpha = float(getattr(env, "dth_iir_alpha", 7872.0 / 65536.0))
+    ma_w = getattr(env, "theta_ma_weights", (0.25, 0.25, 0.25, 0.25))
+    notch_buf = getattr(env, "_notch_buf", None)
+    notch_t = notch_buf.contiguous() if notch_buf is not None else torch.zeros((4, B), device=dev, dtype=torch.float32)
+    use_nn_notch = bool(getattr(env, "use_nn_notch", True))
 
     has_tgt = targets is not None
     tgt_t = targets.contiguous() if has_tgt else env.target_alpha
     has_dist = disturbs is not None
     dist_t = disturbs.contiguous() if has_dist else env.target_alpha
+
+    if theta_noise is None and float(getattr(env, "adc_noise_lsb", 0.0)) > 0.0:
+        theta_noise = torch.randn((T, B), device=dev, dtype=torch.float32) * env.theta_noise_std.unsqueeze(0)
+    has_th_noise = theta_noise is not None
+    if has_th_noise:
+        thn_t = theta_noise.to(device=dev, dtype=torch.float32)
+        if thn_t.ndim == 1:
+            thn_t = thn_t.unsqueeze(1).expand(T, B)
+        thn_t = thn_t.contiguous()
+    else:
+        thn_t = env.target_alpha
 
     has_xs = x_scale is not None
     if has_xs:
@@ -2395,10 +2537,10 @@ def triton_rollout_mlp_q88(
     _rollout_mlp_q88_kernel[(B,)](
         env.state.contiguous(), env.u_prev_q88.contiguous(), env.pwm_prev.contiguous(),
         ma4_seq, fir8_seq, env.dtheta_iir.contiguous(), fir16_seq, env.dalpha_iir.contiguous(),
-        env._last_dalpha_blend.contiguous(),
+        env._last_dalpha_blend.contiguous(), notch_t,
         env.motor_gain_scale.contiguous(), env.b1.contiguous(), env.tau_c_pos.contiguous(), env.tau_c_neg.contiguous(),
         env.v_dead_pos.contiguous(), env.v_dead_neg.contiguous(), env.theta_zero_bias.contiguous(),
-        tgt_t, dist_t,
+        tgt_t, dist_t, thn_t,
         w1_pad, b1, w2, b2, w3, b3,
         xs_t, os_t,
         th_rec, al_rec, pwm_rec, xs_rec, states_rec, final_state,
@@ -2407,6 +2549,7 @@ def triton_rollout_mlp_q88(
         float(ma_w[0]), float(ma_w[1]), float(ma_w[2]), float(ma_w[3]),
         ENABLE_COMP=env.use_hw_fric_comp, QUANTIZE=env.quantize_sensors,
         HAS_TARGETS=has_tgt, HAS_DISTURB=has_dist,
+        HAS_TH_NOISE=has_th_noise, USE_NN_NOTCH=use_nn_notch,
         HAS_X_SCALE=has_xs, HAS_OUT_SCALE=has_os,
         REC_DEG_PWM=record_deg_pwm, REC_STATES_XS=record_states_xs, IS_RK4=is_rk4,
         num_warps=4,
@@ -2430,14 +2573,18 @@ def triton_rollout_expert_q88(
     noise: Optional[torch.Tensor] = None,
     record_deg_pwm: bool = True,
     record_states_xs_ys: bool = False,
+    theta_noise: Optional[torch.Tensor] = None,
 ) -> dict:
     """Single-launch closed-loop rollout using fused nonlinear_expert_policy_q88."""
     B = env.batch_size
     dev = env.device
     T = int(steps)
     ma4_seq, fir8_seq, fir16_seq = _prepare_rollout_init_buffers(env)
-    dth_iir_alpha = float(getattr(env, "dth_iir_alpha", 0.35))
-    ma_w = getattr(env, "theta_ma_weights", (0.40, 0.30, 0.20, 0.10))
+    dth_iir_alpha = float(getattr(env, "dth_iir_alpha", 7872.0 / 65536.0))
+    ma_w = getattr(env, "theta_ma_weights", (0.25, 0.25, 0.25, 0.25))
+    notch_buf = getattr(env, "_notch_buf", None)
+    notch_t = notch_buf.contiguous() if notch_buf is not None else torch.zeros((4, B), device=dev, dtype=torch.float32)
+    use_nn_notch = bool(getattr(env, "use_nn_notch", True))
 
     has_tgt = targets is not None
     tgt_t = targets.contiguous() if has_tgt else env.target_alpha
@@ -2445,6 +2592,17 @@ def triton_rollout_expert_q88(
     dist_t = disturbs.contiguous() if has_dist else env.target_alpha
     has_noise = noise is not None
     noise_t = noise.contiguous() if has_noise else env.target_alpha
+
+    if theta_noise is None and float(getattr(env, "adc_noise_lsb", 0.0)) > 0.0:
+        theta_noise = torch.randn((T, B), device=dev, dtype=torch.float32) * env.theta_noise_std.unsqueeze(0)
+    has_th_noise = theta_noise is not None
+    if has_th_noise:
+        thn_t = theta_noise.to(device=dev, dtype=torch.float32)
+        if thn_t.ndim == 1:
+            thn_t = thn_t.unsqueeze(1).expand(T, B)
+        thn_t = thn_t.contiguous()
+    else:
+        thn_t = env.target_alpha
 
     if record_deg_pwm:
         th_rec = torch.empty((T, B), device=dev, dtype=torch.float32)
@@ -2468,16 +2626,17 @@ def triton_rollout_expert_q88(
     _rollout_expert_q88_kernel[grid](
         env.state.contiguous(), env.u_prev_q88.contiguous(), env.pwm_prev.contiguous(),
         ma4_seq, fir8_seq, env.dtheta_iir.contiguous(), fir16_seq, env.dalpha_iir.contiguous(),
-        env._last_dalpha_blend.contiguous(),
+        env._last_dalpha_blend.contiguous(), notch_t,
         env.motor_gain_scale.contiguous(), env.b1.contiguous(), env.tau_c_pos.contiguous(), env.tau_c_neg.contiguous(),
         env.v_dead_pos.contiguous(), env.v_dead_neg.contiguous(), env.theta_zero_bias.contiguous(),
-        tgt_t, dist_t, noise_t,
+        tgt_t, dist_t, noise_t, thn_t,
         th_rec, al_rec, pwm_rec, xs_rec, ys_rec, states_rec, final_state,
         B, T,
         float(env.deadzone_rad), dth_iir_alpha,
         float(ma_w[0]), float(ma_w[1]), float(ma_w[2]), float(ma_w[3]),
         ENABLE_COMP=env.use_hw_fric_comp, QUANTIZE=env.quantize_sensors,
         HAS_TARGETS=has_tgt, HAS_DISTURB=has_dist, HAS_NOISE=has_noise,
+        HAS_TH_NOISE=has_th_noise, USE_NN_NOTCH=use_nn_notch,
         REC_DEG_PWM=record_deg_pwm, REC_STATES_XS_YS=record_states_xs_ys, IS_RK4=is_rk4,
         BLOCK_B=BLOCK_B,
     )

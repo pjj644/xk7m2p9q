@@ -1,0 +1,87 @@
+{
+  "manual_lock": {
+    "n_clean_holds": 6,
+    "median_adc_min": 3192.0,
+    "median_adc_max": 3200.0,
+    "adc_jump_probs_neg3_to_pos3": [
+      0.0212,
+      0.1214,
+      0.2206,
+      0.2737,
+      0.2206,
+      0.1214,
+      0.0212
+    ]
+  },
+  "fitted_physics": {
+    "J1_nom": 0.00364,
+    "motor_gain_nom": 1.8,
+    "b1_nom": 0.026,
+    "tau_c_nom": 0.0831,
+    "tau_c_static_ratio": 1.028,
+    "v_dead_nom": 0.35
+  },
+  "tau_p_c_nom": 0.00072,
+  "max_zero_bias_rad": 0.038,
+  "heldout_rmse": {
+    "legacy_nominal": {
+      "rms_al_deg": 1.4582130511208706,
+      "rms_da_rad_s": 1.2179075479507446,
+      "rms_th_deg": 2.9913323599824477,
+      "rms_dth_rad_s": 2.356720447540283
+    },
+    "legacy_com8": {
+      "rms_al_deg": 1.0226953234834104,
+      "rms_da_rad_s": 0.7615520358085632,
+      "rms_th_deg": 3.0075679330829796,
+      "rms_dth_rad_s": 2.430898904800415
+    },
+    "step1_real_hw": {
+      "rms_al_deg": 0.9080964885982324,
+      "rms_da_rad_s": 0.6033878326416016,
+      "rms_th_deg": 3.1128474017324983,
+      "rms_dth_rad_s": 2.5384554862976074
+    }
+  },
+  "physics_verification": {
+    "manual_5s_hands_off_lock_passed": true,
+    "kick_breaks_pend_stiction_passed": true,
+    "gravity_falls_outside_cone_passed": true,
+    "legacy_nn_audit_on_real_hw": {
+      "legacy_notchT_steep": {
+        "mean_quiet_pct": 30.71,
+        "mean_sustain_200ms_pct": 0.0,
+        "max_lock_streak_ms": 45.0,
+        "mean_cross14_hz": 136.6,
+        "th_std_deg": 0.49
+      },
+      "no_notch_no_dz_steep": {
+        "mean_quiet_pct": 17.13,
+        "mean_sustain_200ms_pct": 0.0,
+        "max_lock_streak_ms": 14.0,
+        "mean_cross14_hz": 159.2,
+        "th_std_deg": 0.16
+      },
+      "no_notch_no_dz_mute_only": {
+        "mean_quiet_pct": 18.05,
+        "mean_sustain_200ms_pct": 0.0,
+        "max_lock_streak_ms": 13.0,
+        "mean_cross14_hz": 159.1,
+        "th_std_deg": 0.14
+      }
+    }
+  },
+  "historical_mode0_reference": {
+    "quiet_pct": 75.45,
+    "arm_still_pct": 81.04,
+    "true_lock_pct": 72.06,
+    "sustain_50ms_pct": 72.06,
+    "sustain_100ms_pct": 69.46,
+    "sustain_200ms_pct": 68.46,
+    "sustain_500ms_pct": 67.66,
+    "mean_lock_streak_ms": 902.5,
+    "max_lock_streak_ms": 6550.0,
+    "lock_runs": 20,
+    "cross14_hz": 2.51
+  }
+}

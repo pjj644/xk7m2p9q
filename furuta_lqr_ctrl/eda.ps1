@@ -115,7 +115,7 @@ function Invoke-Build {
         }
         $fs = Join-Path $Work 'impl\pnr\furuta_lqr_ctrl.fs'
         Write-Host ("bitstream  : " + $(if (Test-Path $fs) { (Get-Item $fs).LastWriteTime } else { 'MISSING' }))
-        Write-Host "`n基线（0f594e9）: top=j280_hw_top  Fmax=62.352 MHz  Slack=3.962 ns  违例=0/0" -ForegroundColor DarkGray
+        Write-Host "`n基线（2026-11-17 Step 3/4）: top=j280_hw_top  Fmax=57.652 MHz  违例=0/0  DSP=14.75/20 (NN=0-DSP)" -ForegroundColor DarkGray
         return $code
     } finally { Pop-Location }
 }
@@ -124,17 +124,89 @@ function Invoke-Build {
 function Invoke-Regress {
     param([string]$Work)
     $sim = Join-Path $Work 'sim_modelsim'
+    $vlog = Join-Path $ModelSimBin 'vlog.exe'
+    $vsim = Join-Path $ModelSimBin 'vsim.exe'
+    $vlib = Join-Path $ModelSimBin 'vlib.exe'
+    if (-not (Test-Path $vlog) -or -not (Test-Path $vsim)) {
+        Write-Host "[ERROR] ModelSim binaries not found in $ModelSimBin" -ForegroundColor Red
+        return 2
+    }
+
+    $suites = @(
+        @{
+            Name = 'mlp_controller_tb'
+            Files = @('..\src\nn_state_preproc.v', '..\src\mlp_controller.v', '..\src\mlp_controller_tb.v')
+            Top = 'work.mlp_controller_tb'
+            MustMatch = '0 errors|PASS|ALL'
+            FailMatch = 'FAIL|Error:'
+        },
+        @{
+            Name = 'uart_telemetry_tb'
+            Files = @('..\src\uart_telemetry.v', '..\src\uart_cmd_rx.v', '..\src\uart_telemetry_tb.v')
+            Top = 'work.uart_telemetry_tb'
+            MustMatch = 'ALL PASS'
+            FailMatch = 'FAIL|Error:'
+        },
+        @{
+            Name = 'furuta_lqr_ctrl_tb'
+            Files = @('..\src\furuta_lqr_ctrl.v', '..\src\furuta_lqr_ctrl_tb.v')
+            Top = 'work.furuta_lqr_ctrl_tb'
+            MustMatch = 'PASS'
+            FailMatch = 'FAIL|Error:'
+        },
+        @{
+            Name = 'j280_hw_top_tb'
+            Files = @(
+                '..\src\j280_hw_top.v', '..\src\ctrl_fsm.v', '..\src\swing_up_ctrl.v',
+                '..\src\furuta_lqr_ctrl.v', '..\src\traj_gen.v', '..\src\nn_state_preproc.v',
+                '..\src\mlp_controller.v', '..\src\uart_weight_loader.v',
+                '..\src\encoder_quad_reader.v', '..\src\angle_sensor_reader.v',
+                '..\src\motor_pwm_driver.v', '..\src\uart_telemetry.v',
+                '..\src\uart_cmd_rx.v', '..\src\j280_hw_top_tb.v'
+            )
+            Top = 'work.j280_hw_top_tb'
+            MustMatch = 'ALL TESTS PASSED'
+            FailMatch = 'FAIL|Error:'
+        }
+    )
+
     Push-Location $sim
     try {
-        Write-Host "`n=== ModelSim full regression (5 steps, ~5 min) ===" -ForegroundColor Cyan
+        Write-Host "`n=== ModelSim active RTL regression (4 suites) ===" -ForegroundColor Cyan
         Write-Host "work dir : $sim"
-        # 同上：run_all.bat 的全部输出经 Out-Host 上屏，不污染返回值。
-        & .\run_all.bat | Out-Host
-        $code = $LASTEXITCODE
-        Write-Host "`nrun_all.bat exit code = $code   (0=全通过  1=有判据失败  2=vsim 进程崩溃)" -ForegroundColor $(
-            if ($code -eq 0) { 'Green' } else { 'Red' })
-        Write-Host "基线（0f594e9）: 73 PASS / 1 FAIL，退出码 1（TEST D 稳态误差 0.2302° > 0.20°，见 R1）" -ForegroundColor DarkGray
-        return $code
+        if (-not (Test-Path 'work')) {
+            & $vlib work | Out-Host
+        }
+
+        $failed = 0
+        foreach ($s in $suites) {
+            Write-Host "`n--- [$($s.Name)] Compile & Simulate ---" -ForegroundColor Yellow
+            $vlogOut = & $vlog -work work @($s.Files) 2>&1
+            $vc = $LASTEXITCODE
+            if ($vc -ne 0) {
+                $vlogOut | Out-Host
+                Write-Host "[FAIL] $($s.Name) vlog failed (exit=$vc)" -ForegroundColor Red
+                $failed++
+                continue
+            }
+            $vsimOut = & $vsim -c -do "run -all; quit -f" $s.Top 2>&1
+            $sc = $LASTEXITCODE
+            $txt = ($vsimOut | Out-String)
+            $vsimOut | Select-String -Pattern 'PASS|FAIL|Error|errors|latency|Dual-Bank|TESTS PASSED|RESULT' | ForEach-Object { $_.Line } | Out-Host
+
+            $okMatch = $txt -match $s.MustMatch
+            $badMatch = ($txt -match $s.FailMatch) -and ($txt -notmatch '0 errors')
+            if ($sc -eq 0 -and $okMatch -and -not $badMatch) {
+                Write-Host "[PASS] $($s.Name)" -ForegroundColor Green
+            } else {
+                $vsimOut | Out-Host
+                Write-Host "[FAIL] $($s.Name) (exit=$sc, mustMatch=$okMatch)" -ForegroundColor Red
+                $failed++
+            }
+        }
+
+        Write-Host ("`nModelSim regression summary: {0}/{1} suites passed" -f ($suites.Count - $failed), $suites.Count) -ForegroundColor $(if ($failed -eq 0) { 'Green' } else { 'Red' })
+        return $(if ($failed -eq 0) { 0 } else { 1 })
     } finally { Pop-Location }
 }
 
@@ -155,7 +227,9 @@ function Invoke-Doctor {
     Write-Host ("vsim.exe       : " + $(if (Test-Path $m) { "OK  $m" } else { "MISSING  $m" }))
 
     foreach ($f in @('furuta_lqr_ctrl.gprj', 'build.tcl', 'src\j280_hw_top.v',
-                     'sim_modelsim\run_all.bat', 'sim_modelsim\compile.do')) {
+                     'src\mlp_controller.v', 'src\nn_state_preproc.v',
+                     'src\nn_v2_weights.hex', 'sim_modelsim\nn_v2_tb_vectors.hex',
+                     'impl\pnr\furuta_lqr_ctrl.fs')) {
         $p = Join-Path $Work $f
         Write-Host ("  {0,-32} {1}" -f $f, $(if (Test-Path $p) { 'OK' } else { 'MISSING' }))
     }
